@@ -1,0 +1,49 @@
+--- a/entry/src/main/ets/service/ComputerManager.ets
++++ b/entry/src/main/ets/service/ComputerManager.ets
+@@ -105,6 +105,7 @@
+   private onComputerListChanged: (() => void) | null = null;
+   private isInitialized: boolean = false;
+   private pollingTimerId: number = -1;
++  private readonly pendingRefreshes: Map<ComputerInfo, Promise<void>> = new Map();
+   private isPollingActive: boolean = false;
+   private netConnection: connection.NetConnection | null = null;
+   /** 离线轮询计数：连续失败次数，达到 INITIAL_POLL_TRIES/OFFLINE_POLL_TRIES 阈值后才标 OFFLINE */
+@@ -796,16 +797,7 @@
+   async refreshAllComputers(): Promise<void> {
+     try {
+       await Promise.all(
+-        Array.from(this.computers.values()).map(async (computer) => {
+-          try {
+-            await this.pollComputer(computer);
+-          } catch (err) {
+-            // pollComputer 内部已处理网络错误；意外异常仍按一次失败计数
+-            Logger.warn('ComputerManager', `ComputerManager: ${computer.name} 轮询异常:`, err);
+-            this.handlePollFailure(computer);
+-          }
+-          this.notifyListChanged();
+-        })
++        Array.from(this.computers.values()).map(computer => this.refreshComputerOnce(computer))
+       );
+     } catch (err) {
+       Logger.error('ComputerManager', 'ComputerManager: refreshAllComputers 异常:', err);
+@@ -818,6 +810,20 @@
+       });
+       this.notifyListChanged();
+     }
++  }
++
++  private refreshComputerOnce(computer: ComputerInfo): Promise<void> {
++    const pending = this.pendingRefreshes.get(computer);
++    if (pending) return pending;
++    const next = this.pollComputer(computer)
++      .catch((err: Error) => {
++        Logger.warn('ComputerManager', '刷新电脑状态失败', err);
++        this.handlePollFailure(computer);
++      })
++      .then(() => this.notifyListChanged())
++      .finally(() => { this.pendingRefreshes.delete(computer); });
++    this.pendingRefreshes.set(computer, next);
++    return next;
+   }
+ 
+   /**

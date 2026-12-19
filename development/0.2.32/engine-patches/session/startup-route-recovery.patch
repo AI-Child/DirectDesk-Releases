@@ -1,0 +1,81 @@
+diff --git a/app/streaming/session.h b/app/streaming/session.h
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -137,7 +137,7 @@
+ signals:
+     void stageStarting(QString stage);
+ 
+-    void stageFailed(QString stage, int errorCode, QString failingPorts);
++    void stageFailed(QString stage, int errorCode, QString failingPorts, bool retryRoute);
+ 
+     void connectionStarted();
+ 
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -81,13 +81,24 @@
+ 
+ void Session::clStageFailed(int stage, int errorCode)
+ {
++    const QString name = QString::fromLocal8Bit(LiGetStageName(stage));
++#ifdef Q_OS_WIN32
++    // Only the DirectDesk launcher handles temporary failures of a paired stream.
++    // Other stages (e.g. codec negotiation) and ordinary Moonlight still show their error.
++    if (stage == STAGE_RTSP_HANDSHAKE && qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" &&
++            qgetenv("DIRECTDESK_REPORT_RTSP_FAILURE") == "1" &&
++            (errorCode == WSAECONNRESET || errorCode == WSAECONNABORTED || errorCode == WSAETIMEDOUT)) {
++        emit s_ActiveSession->stageFailed(name, errorCode, QString(), true);
++        return;
++    }
++#endif
+     // Perform the port test now, while we're on the async connection thread and not blocking the UI.
+     unsigned int portFlags = LiGetPortFlagsFromStage(stage);
+     s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+ 
+     char failingPorts[128];
+     LiStringifyPortFlags(portFlags, ", ", failingPorts, sizeof(failingPorts));
+-    emit s_ActiveSession->stageFailed(QString::fromLocal8Bit(LiGetStageName(stage)), errorCode, QString(failingPorts));
++    emit s_ActiveSession->stageFailed(name, errorCode, QString(failingPorts), false);
+ }
+ 
+ void Session::clConnectionTerminated(int errorCode)
+diff --git a/app/gui/StreamSegue.qml b/app/gui/StreamSegue.qml
+--- a/app/gui/StreamSegue.qml
++++ b/app/gui/StreamSegue.qml
+@@ -13,6 +13,7 @@
+                                            qsTr("Starting %1...").arg(appName)
+     property bool isResume : false
+     property bool quitAfter : false
++    property bool retryRoute : false
+ 
+     function stageStarting(stage)
+     {
+@@ -20,8 +21,12 @@
+         stageText = qsTr("Starting %1...").arg(stage)
+     }
+ 
+-    function stageFailed(stage, errorCode, failingPorts)
+-    {
++    function stageFailed(stage, errorCode, failingPorts, recoverable)
++    {
++        if (quitAfter && recoverable) {
++            retryRoute = true
++            return
++        }
+         // Display the error dialog after Session::exec() returns
+         streamSegueErrorDialog.text = qsTr("Starting %1 failed: Error %2").arg(stage).arg(errorCode)
+ 
+@@ -73,7 +78,12 @@
+             stackView.pop()
+         }
+ 
+-        if (quitAfter && !streamSegueErrorDialog.text) {
++        if (quitAfter && retryRoute) {
++            // The launcher checks the same device and may open one further stream.
++            // Wait for sessionFinished so the failed attempt releases its resources.
++            Qt.exit(75)
++        }
++        else if (quitAfter && !streamSegueErrorDialog.text) {
+             // If this was a CLI launch without errors, exit now
+             Qt.quit()
+         }

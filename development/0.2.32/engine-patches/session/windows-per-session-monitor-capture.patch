@@ -1,0 +1,330 @@
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -7,7 +7,10 @@
+ #include <array>
+ #include <atomic>
+ #include <bitset>
++#include <condition_variable>
+ #include <list>
++#include <map>
++#include <mutex>
+ #include <thread>
+ #include <utility>
+ 
+@@ -669,6 +672,7 @@
+ 
+     safe::signal_t reinit_event;  ///< Reinit event.
+     const encoder_t *encoder_p;  ///< Encoder p.
++    std::optional<std::string> output_name;
+     sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;  ///< Display wp.
+   };
+ 
+@@ -1562,7 +1566,8 @@
+     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
+     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
+     safe::signal_t &reinit_event,
+-    const encoder_t &encoder
++    const encoder_t &encoder,
++    const std::optional<std::string> &output_name
+   ) {
+     std::vector<capture_ctx_t> capture_ctxs;
+ 
+@@ -1578,7 +1583,9 @@
+       }
+     });
+ 
+-    auto switch_display_event = mail::man->event<int>(mail::switch_display);
++    // Windows streams that share an output have a fixed capture source.
++    // The legacy capture path still accepts global display requests.
++    auto switch_display_event = output_name ? nullptr : mail::man->event<int>(mail::switch_display);
+ 
+     // Wait for the initial capture context or a request to stop the queue
+     auto initial_capture_ctx = capture_ctx_queue->pop();
+@@ -1592,6 +1599,10 @@
+     std::vector<std::string> display_names;
+     int display_p = -1;
+     refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
++    if (output_name && !output_name->empty()) {
++      const auto output = std::find(display_names.begin(), display_names.end(), *output_name);
++      if (output != display_names.end()) display_p = static_cast<int>(output - display_names.begin());
++    }
+     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+     if (!disp) {
+       return;
+@@ -1725,7 +1736,7 @@
+           capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
+         }
+ 
+-        if (switch_display_event->peek()) {
++        if (switch_display_event && switch_display_event->peek()) {
+           artificial_reinit = true;
+           return false;
+         }
+@@ -1783,7 +1794,7 @@
+               refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+ 
+               // Process any pending display switch with the new list of displays
+-              if (switch_display_event->peek()) {
++              if (switch_display_event && switch_display_event->peek()) {
+                 display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
+               }
+ 
+@@ -2407,7 +2418,8 @@
+     std::unique_ptr<platf::encode_device_t> encode_device,
+     safe::signal_t &reinit_event,
+     const encoder_t &encoder,
+-    void *channel_data
++    void *channel_data,
++    const safe::mail_raw_t::event_t<int> &select_output
+   ) {
+     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+     if (!session) {
+@@ -2507,7 +2519,8 @@
+       //
+       // Ensure that this check occurs as close as possible to the encode call to prevent packets
+       // in flight after encoder teardown.
+-      if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
++      if (shutdown_event->peek() || !images->running() || (select_output && select_output->peek()) ||
++          (reinit_event.peek() && frame_nr > 1)) {
+         break;
+       }
+ 
+@@ -2895,23 +2908,19 @@
+    * @param config Video configuration.
+    * @param channel_data Opaque channel data passed to packets.
+    */
+-  void capture_async(
++  void capture_async_output(
+     safe::mail_t mail,
+     config_t &config,
+-    void *channel_data
++    void *channel_data,
++    capture_thread_async_ctx_t *ref,
++    int &frame_nr,
++    const safe::mail_raw_t::event_t<int> &select_output
+   ) {
+     auto shutdown_event = mail->event<bool>(mail::shutdown);
+-
+     auto images = std::make_shared<img_event_t::element_type>();
+     auto lg = util::fail_guard([&]() {
+       images->stop();
+-      shutdown_event->raise(true);
+     });
+-
+-    auto ref = capture_thread_async.ref();
+-    if (!ref) {
+-      return;
+-    }
+ 
+     ref->capture_ctx_queue->raise(capture_ctx_t {images, config});
+ 
+@@ -2919,15 +2928,13 @@
+       return;
+     }
+ 
+-    int frame_nr = 1;
+-
+     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+ 
+     // Encoding takes place on this thread
+     platf::adjust_thread_priority(platf::thread_priority_e::high);
+ 
+-    while (!shutdown_event->peek() && images->running()) {
++    while (!shutdown_event->peek() && images->running() && !(select_output && select_output->peek())) {
+       // Wait for the main capture event when the display is being reinitialized
+       if (ref->reinit_event.peek()) {
+         std::this_thread::sleep_for(20ms);
+@@ -2974,9 +2981,98 @@
+         std::move(encode_device),
+         ref->reinit_event,
+         *ref->encoder_p,
+-        channel_data
++        channel_data,
++        select_output
+       );
+     }
++  }
++
++#ifdef _WIN32
++  struct output_capture_t;
++
++  struct output_slot_t {
++    std::mutex gate;
++    std::condition_variable released;
++    std::weak_ptr<output_capture_t> active;
++    bool running = false;
++  };
++
++  struct output_capture_t {
++    capture_thread_async_ctx_t context;
++    std::shared_ptr<output_slot_t> slot;
++
++    ~output_capture_t() {
++      if (!slot) return;
++      end_capture_async(context);
++      {
++        std::lock_guard guard {slot->gate};
++        slot->running = false;
++      }
++      slot->released.notify_all();
++    }
++  };
++
++  std::shared_ptr<output_capture_t> capture_for_output(const std::string &output) {
++    static std::mutex lock;
++    static std::map<std::string, std::weak_ptr<output_slot_t>> outputs;
++    std::shared_ptr<output_slot_t> slot;
++    {
++      std::lock_guard guard {lock};
++      std::erase_if(outputs, [](const auto &entry) { return entry.second.expired(); });
++      auto &entry = outputs[output];
++      slot = entry.lock();
++      if (!slot) {
++        slot = std::make_shared<output_slot_t>();
++        entry = slot;
++      }
++    }
++
++    std::unique_lock guard {slot->gate};
++    while (slot->running) {
++      if (auto existing = slot->active.lock()) return existing;
++      // A previous worker is releasing the same output. Wait for that worker
++      // to close its display handle before opening another capture on it.
++      slot->released.wait(guard);
++    }
++    auto capture = std::make_shared<output_capture_t>();
++    capture->context.output_name = output;
++    if (start_capture_async(capture->context) != 0) return nullptr;
++    capture->slot = slot;
++    slot->active = capture;
++    slot->running = true;
++    return capture;
++  }
++#endif
++
++  void capture_async(safe::mail_t mail, config_t &config, void *channel_data) {
++    auto shutdown = mail->event<bool>(mail::shutdown);
++    auto cleanup = util::fail_guard([&]() { shutdown->raise(true); });
++    int frame_nr = 1;
++#ifdef _WIN32
++    auto select_output = mail->event<int>(mail::switch_display);
++    // The empty key represents the configured default display. Capture and
++    // encoding stay split, and windows viewing the same output share capture.
++    std::string output;
++    while (!shutdown->peek()) {
++      {
++        auto capture = capture_for_output(output);
++        if (!capture) return;
++        capture_async_output(mail, config, channel_data, &capture->context, frame_nr, select_output);
++      }
++      const auto requested = select_output->pop(0ms);
++      if (!requested || shutdown->peek()) return;
++      std::vector<std::string> names;
++      int default_index = -1;
++      refresh_displays(chosen_encoder->platform_formats->dev_type, names, default_index);
++      if (*requested >= 0 && *requested < static_cast<int>(names.size())) {
++        output = *requested == default_index ? std::string {} : names[*requested];
++      }
++      mail->event<bool>(mail::idr)->raise(true);
++    }
++#else
++    auto capture = capture_thread_async.ref();
++    if (capture) capture_async_output(mail, config, channel_data, capture.get(), frame_nr, nullptr);
++#endif
+   }
+ 
+   /**
+@@ -3690,7 +3786,8 @@
+       capture_thread_ctx.capture_ctx_queue,
+       std::ref(capture_thread_ctx.display_wp),
+       std::ref(capture_thread_ctx.reinit_event),
+-      std::ref(*capture_thread_ctx.encoder_p)
++      std::ref(*capture_thread_ctx.encoder_p),
++      capture_thread_ctx.output_name
+     };
+ 
+     return 0;
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -270,13 +270,15 @@
+      */
+     input_t(
+       safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event,
+-      platf::feedback_queue_t feedback_queue
++      platf::feedback_queue_t feedback_queue,
++      safe::mail_raw_t::event_t<int> output_events
+     ):
+         shortcutFlags {},
+         gamepads(MAX_GAMEPADS),
+         client_context {platf::allocate_client_input_context(platf_input)},
+         touch_port_event {std::move(touch_port_event)},
+         feedback_queue {std::move(feedback_queue)},
++        output_events {std::move(output_events)},
+         mouse_left_button_timeout {},
+         touch_port {{0, 0, 0, 0, 0, 0}, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0},
+         accumulated_vscroll_delta {},
+@@ -295,6 +297,7 @@
+ 
+     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;  ///< Touch port event.
+     platf::feedback_queue_t feedback_queue;  ///< Queue used to deliver controller feedback to the platform backend.
++    safe::mail_raw_t::event_t<int> output_events;
+ 
+     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
+     std::mutex input_queue_lock;  ///< Input queue lock.
+@@ -404,6 +407,7 @@
+   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
+     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
++    input->output_events = mail->event<int>(mail::switch_display);
+ 
+     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
+       auto &gamepad = input->gamepads[client_index];
+@@ -423,14 +427,18 @@
+    * @param keyCode The VKEY code
+    * @return 0 if no shortcut applied, > 0 if shortcut applied.
+    */
+-  inline int apply_shortcut(short keyCode) {
++  inline int apply_shortcut(const input_t &input, short keyCode) {
+     constexpr auto VK_F1 = 0x70;
+     constexpr auto VK_F13 = 0x7C;
+ 
+     BOOST_LOG(debug) << "Apply Shortcut: 0x"sv << util::hex((std::uint8_t) keyCode).to_string_view();
+ 
+     if (keyCode >= VK_F1 && keyCode <= VK_F13) {
++#ifdef _WIN32
++      input.output_events->raise(keyCode - VK_F1);
++#else
+       mail::man->event<int>(mail::switch_display)->raise(keyCode - VK_F1);
++#endif
+       return 1;
+     }
+ 
+@@ -1152,7 +1160,7 @@
+     if (packet->flags == 0x40 && packet->modifiers == 0x00) {
+       const auto ordinal = static_cast<unsigned>(util::endian::little(packet->keyCode));
+       if (util::endian::little(packet->header.magic) == KEY_DOWN_EVENT_MAGIC && ordinal > 0 && ordinal <= 13) {
+-        mail::man->event<int>(mail::switch_display)->raise(ordinal - 1);
++        input->output_events->raise(ordinal - 1);
+         BOOST_LOG(info) << "DirectDesk selected capture output " << ordinal;
+       }
+       return;
+@@ -1193,7 +1201,7 @@
+       if (!release) {
+         // A new key has been pressed down, we need to check for key combo's
+         // If a key-combo has been pressed down, don't pass it through
+-        if (input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(keyCode) > 0) {
++        if (input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(*input, keyCode) > 0) {
+           return;
+         }
+ 
+@@ -2330,7 +2338,8 @@
+       } else {
+         input = std::make_shared<input_t>(
+           mail->event<input::touch_port_t>(mail::touch_port),
+-          mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
++          mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback),
++          mail->event<int>(mail::switch_display)
+         );
+         state.inputs.try_emplace(std::move(session_id), input);
+       }

@@ -1,0 +1,45 @@
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -560,6 +560,9 @@
+ // endpoint-refresh API. The conservative implementation no longer returns
+ // this code because a probe timeout is not proof that the session failed.
+ #define ML_ERROR_ENDPOINT_REFRESH_FAILED -106
++
++// A connected ENet peer stopped acknowledging local retransmissions.
++#define ML_ERROR_DIRECTDESK_ACK_TIMEOUT -107
+ 
+ // This callback is invoked to log debug message
+ typedef void(*ConnListenerLogMessage)(const char* format, ...);
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -1535,6 +1535,7 @@
+ 
+         // Poll for new packets and process retransmissions
+         err = serviceEnetHost(client, &event, 0);
++        bool localAckTimeout = client->establishedTimeouts != 0 && !disconnectPending;
+ 
+         // Compute the next time we need to wake up to handle
+         // the RTO timer or a ping.
+@@ -1879,7 +1880,9 @@
+                 PltLockMutex(&enetMutex);
+                 enet_peer_disconnect_now(peer, 0);
+                 PltUnlockMutex(&enetMutex);
+-                ListenerCallbacks.connectionTerminated((int)terminationErrorCode);
++                // A peer-supplied termination reason cannot request local recovery.
++                ListenerCallbacks.connectionTerminated((int)terminationErrorCode ==
++                    ML_ERROR_DIRECTDESK_ACK_TIMEOUT ? -1 : (int)terminationErrorCode);
+                 free(ctlHdr);
+                 return;
+             }
+@@ -1887,8 +1890,9 @@
+             free(ctlHdr);
+         }
+         else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+-            Limelog("Control stream received unexpected disconnect event\n");
+-            ListenerCallbacks.connectionTerminated(controlTransportError(CONTROL_STREAM_GENERIC_ERROR));
++            Limelog("Control stream disconnected (%s)\n", localAckTimeout ? "local acknowledgement timeout" : "peer disconnect");
++            ListenerCallbacks.connectionTerminated(localAckTimeout ? ML_ERROR_DIRECTDESK_ACK_TIMEOUT :
++                controlTransportError(CONTROL_STREAM_GENERIC_ERROR));
+             return;
+         }
+     }

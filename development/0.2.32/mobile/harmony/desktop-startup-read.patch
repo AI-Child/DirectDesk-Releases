@@ -1,0 +1,88 @@
+--- a/entry/src/main/ets/service/streaming/NvHttp.ets
++++ b/entry/src/main/ets/service/streaming/NvHttp.ets
+@@ -1057,6 +1057,11 @@
+    * @param opts.isCancelled 取消检查回调，返回 true 时立即抛出 lastErr
+    * @param opts.onRetry (attempt, maxAttempts, err) → 业务层可上报进度/UI 文案
+    */
++  private emptyDesktopTunnelReply(error: Error): boolean {
++    return /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address) &&
++      error.message.toLowerCase().endsWith('server returned nothing (no headers, no data)');
++  }
++
+   async getServerInfoRobust(opts?: GetServerInfoRobustOptions): Promise<ServerInfo> {
+     const maxAttempts = opts?.maxAttempts ?? NvHttp.DEFAULT_ROBUST_MAX_ATTEMPTS;
+     const delayMs = opts?.delayMs ?? NvHttp.DEFAULT_ROBUST_DELAY_MS;
+@@ -1073,7 +1078,7 @@
+         return result;
+       } catch (err) {
+         lastErr = err instanceof Error ? err : new Error(String(err));
+-        const transient = NvHttp.isTransientNetworkError(lastErr);
++        const transient = NvHttp.isTransientNetworkError(lastErr) || this.emptyDesktopTunnelReply(lastErr);
+         // 用户取消 → 抛出独立的取消错误，调用方可与网络错误区分
+         if (isCancelled()) {
+           throw NvHttp.makeCanceledError(lastErr);
+@@ -1101,11 +1106,21 @@
+    * 获取应用列表（仅 HTTPS，匹配 Android 行为）
+    * HTTPS 端口通过 getHttpsBaseUrl() 自动解析；超时时按 frp 规则重试
+    */
+-  async getAppList(): Promise<AppEntry[]> {
++  async getAppList(active?: () => boolean): Promise<AppEntry[]> {
+     Logger.info('NvHttp', `NvHttp.getAppList: serverCert=${this.serverCert ? '有(长度' + this.serverCert.length + ')' : '无'}, hasCertFiles=${this.hasCertificateFiles()}`);
+     // 与 Android 一致：只使用 HTTPS + 客户端证书，不 fallback 到 HTTP
+     const tunneled = /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address);
+-    const response = await this.doHttpsRequestWithFrpRetry('applist', tunneled ? { connectTimeout:20000, transferTimeout:25000 } : undefined);
++    const options: NvHttpPathRequestOptions | undefined = tunneled ? { connectTimeout:20000, transferTimeout:25000 } : undefined;
++    let response: string;
++    try {
++      response = await this.doHttpsRequestWithFrpRetry('applist', options);
++    } catch (err) {
++      const cause = err instanceof Error ? err : new Error(String(err));
++      if (!active || !active() || !this.emptyDesktopTunnelReply(cause)) throw cause;
++      await new Promise<void>(resolve => setTimeout(resolve, 500));
++      if (!active()) throw NvHttp.makeCanceledError(cause);
++      response = await this.doHttpsRequestWithFrpRetry('applist', options);
++    }
+     Logger.info('NvHttp', `NvHttp.getAppList: HTTPS 请求成功`);
+     return this.parseAppList(response);
+   }
+--- a/entry/src/main/ets/viewmodel/PcListActions.ets
++++ b/entry/src/main/ets/viewmodel/PcListActions.ets
+@@ -82,7 +82,7 @@
+   }
+ 
+   /** 快速串流 */
+-  async handleQuickStream(computer: ObservableComputer, desktopOnly: boolean = false, reportToCaller: boolean = false): Promise<void> {
++  async handleQuickStream(computer: ObservableComputer, desktopOnly: boolean = false, reportToCaller: boolean = false, active?: () => boolean): Promise<void> {
+     if (!computer.isOnline || !computer.isPaired) {
+       if (reportToCaller) throw new Error('设备未就绪');
+       ToastQueue.show({ message: '设备未就绪' });
+@@ -100,7 +100,8 @@
+       }
+       const context = UI.get().getHostContext() as common.UIAbilityContext;
+       const nvHttp = NvHttp.fromComputer(computerInfo, context);
+-      const apps = await nvHttp.getAppList();
++      const apps = await nvHttp.getAppList(active);
++      if (active && !active()) return;
+       const desktop = apps.find(a => /^(desktop|directdesk desktop|桌面|远程桌面)$/i.test(a.name.trim()));
+       if (desktopOnly && (!desktop || (computer.runningGameId > 0 && computer.runningGameId !== desktop.id))) {
+         AppNav.push('AppListPageV2', { computerId: computer.uuid } as AppListPageParams);
+--- a/entry/src/main/ets/pages/PcListPageV2.ets
++++ b/entry/src/main/ets/pages/PcListPageV2.ets
+@@ -527,7 +527,7 @@
+             const known = this.viewModel.computers.filter(c => c.address === peer.address && c.isPaired && !!c.serverCert);
+             if (known.length > 1) return false;
+             if (known.length === 1 && known[0].isOnline) {
+-              await this.actions.handleQuickStream(known[0], true, true);
++              await this.actions.handleQuickStream(known[0], true, true, active);
+               return true;
+             }
+             const host = await this.computerManager.addComputer(peer.address);
+@@ -535,7 +535,7 @@
+             await this.syncViewModelFromManager();
+             const live = this.viewModel.computers.find(c => c.uuid === host.uuid && c.isOnline);
+             if (!active() || !live || (live.isPaired && !live.serverCert)) return false;
+-            if (live.isPaired) await this.actions.handleQuickStream(live, true, true);
++            if (live.isPaired) await this.actions.handleQuickStream(live, true, true, active);
+             else this.actions.handleComputerTap(live);
+             return true;
+           }

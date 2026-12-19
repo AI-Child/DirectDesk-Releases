@@ -1,0 +1,45 @@
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.h
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.h
+@@ -75,4 +75,7 @@
+     int m_DisplayFps;
+     PVIDEO_STATS m_VideoStats;
+     int m_RendererAttributes;
++#ifdef Q_OS_WIN32
++    void* m_DirectDeskWindow = nullptr;
++#endif
+ };
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+@@ -264,6 +264,14 @@
+     m_MaxVideoFps = maxVideoFps;
+     m_DisplayFps = StreamUtils::getDisplayRefreshRate(window);
+     m_RendererAttributes = m_VsyncRenderer->getRendererAttributes();
++#ifdef Q_OS_WIN32
++    if (qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1) {
++        SDL_SysWMinfo info {};
++        SDL_VERSION(&info.version);
++        if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_WINDOWS)
++            m_DirectDeskWindow = info.info.win.window;
++    }
++#endif
+ 
+     if (enablePacing) {
+         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+@@ -337,6 +345,17 @@
+ 
+     // Render it
+     m_VsyncRenderer->renderFrame(frame);
++#ifdef Q_OS_WIN32
++    if (m_DirectDeskWindow) {
++        const auto window = static_cast<HWND>(m_DirectDeskWindow);
++        // Decoder probes also render test frames. Publish readiness only on the actual stream window.
++        if (GetPropW(window, L"DirectDesk.Session") &&
++                SetPropW(window, L"DirectDesk.FirstFrame", reinterpret_cast<HANDLE>(1))) {
++            m_DirectDeskWindow = nullptr;
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DirectDesk first frame submitted to display");
++        }
++    }
++#endif
+     uint64_t afterRender = LiGetMicroseconds();
+ 
+     m_VideoStats->totalRenderTimeUs += (afterRender - beforeRender);

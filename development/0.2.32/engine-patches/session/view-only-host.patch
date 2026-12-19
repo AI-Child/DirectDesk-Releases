@@ -1,0 +1,125 @@
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -475,5 +475,7 @@
+     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
+ 
+-    launch_session->host_audio = host_audio;
++    launch_session->directdesk_view_only = get_arg(args, "directdeskViewOnly", "0") == "1";
++    // Viewing the desktop should leave any physical speakers in their current state.
++    launch_session->host_audio = host_audio || launch_session->directdesk_view_only;
+     launch_session->directdesk_auto_fps = get_arg(args, "directdeskAutoFps", "0") == "1";
+     std::stringstream mode = std::stringstream(get_arg(args, "mode", "0x0x0"));
+@@ -1376,15 +1378,15 @@
+     }
+ 
+-    host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+-    auto launch_session = make_launch_session(host_audio, args);
++    auto launch_session = make_launch_session(util::from_view(get_arg(args, "localAudioPlayMode")), args);
++    if (!launch_session->directdesk_view_only) host_audio = launch_session->host_audio;
+ 
+     if (rtsp_stream::session_count() == 0) {
+       // The display should be restored in case something fails as there are no other sessions.
+-      revert_display_configuration = true;
++      revert_display_configuration = !launch_session->directdesk_view_only;
+ 
+       // We want to prepare display only if there are no active sessions at
+       // the moment. This should be done before probing encoders as it could
+       // change the active displays.
+-      display_device::configure_display(config::video, *launch_session);
++      if (!launch_session->directdesk_view_only) display_device::configure_display(config::video, *launch_session);
+ 
+       // Probe encoders again before streaming to ensure our chosen
+@@ -1434,4 +1436,5 @@
+     );
+     tree.put("root.gamesession", 1);
++    if (launch_session->directdesk_view_only) tree.put("root.DirectDeskViewOnly", 1);
+ 
+     rtsp_stream::launch_session_raise(launch_session);
+@@ -1487,10 +1490,16 @@
+     // Newer Moonlight clients send localAudioPlayMode on /resume too,
+-    // so we should use it if it's present in the args and there are
+-    // no active sessions we could be interfering with.
++    // and Windows capture keeps physical mute references per session.
++    // Keep the group default for older clients that omit the setting.
+     const bool no_active_sessions {rtsp_stream::session_count() == 0};
++    bool session_host_audio = host_audio;
+-    if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+-    }
+-    const auto launch_session = make_launch_session(host_audio, args);
++    const auto requested_host_audio = args.find("localAudioPlayMode"s);
++    if (requested_host_audio != std::end(args)) {
++#ifndef _WIN32
++      if (no_active_sessions)
++#endif
++        session_host_audio = util::from_view(requested_host_audio->second);
++    }
++    const auto launch_session = make_launch_session(session_host_audio, args);
++    if (no_active_sessions && !launch_session->directdesk_view_only) host_audio = session_host_audio;
+ 
+     if (no_active_sessions) {
+@@ -1498,5 +1507,5 @@
+       // the moment. This should be done before probing encoders as it could
+       // change the active displays.
+-      display_device::configure_display(config::video, *launch_session);
++      if (!launch_session->directdesk_view_only) display_device::configure_display(config::video, *launch_session);
+ 
+       // Probe encoders again before streaming to ensure our chosen
+@@ -1535,4 +1544,5 @@
+     );
+     tree.put("root.resume", 1);
++    if (launch_session->directdesk_view_only) tree.put("root.DirectDeskViewOnly", 1);
+ 
+     rtsp_stream::launch_session_raise(launch_session);
+@@ -1696,4 +1706,8 @@
+     };
+     https_server.resource["^/applist$"]["GET"] = applist;
++    // Keep capability discovery on the same paired HTTPS service as the launch request.
++    https_server.resource["^/directdesk-view-only$"]["GET"] = [](resp_https_t response, req_https_t) {
++      response->write("DirectDesk/ViewOnly/1");
++    };
+ #ifdef _WIN32
+     // These two read-only resources inherit GameStream's paired-client TLS check.
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -27,4 +27,5 @@
+     uint32_t control_connect_data;  ///< Client-provided token used when connecting the control channel.
+ 
++    bool directdesk_view_only = false;
+     bool host_audio;  ///< Whether host audio should be played locally.
+     bool directdesk_auto_fps = false;
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -501,4 +501,5 @@
+     safe::mail_t mail;  ///< Mailbox used to distribute packets and lifecycle events.
+ 
++    bool directdesk_view_only = false;
+     std::shared_ptr<input::input_t> input;  ///< Platform input device state for this stream.
+ 
+@@ -1174,4 +1175,6 @@
+   // paste on the same single input worker that handles ordinary keyboard input.
+   void dispatch_verified_input(session_t *session, std::vector<uint8_t> &&plaintext) {
++    // A viewing session has no platform input device, including clipboard input.
++    if (session->directdesk_view_only) return;
+ #ifdef _WIN32
+     if (dd_clipboard::is_paste(plaintext)) {
+@@ -2298,5 +2301,5 @@
+       // Reset input on session stop to avoid stuck repeated keys
+       BOOST_LOG(debug) << "Resetting Input..."sv;
+-      input::reset(session.input);
++      if (session.input) input::reset(session.input);
+ 
+       // If this is the last session, invoke the platform callbacks
+@@ -2327,5 +2330,5 @@
+      */
+     int start(session_t &session, const std::string &addr_string) {
+-      session.input = input::alloc(session.mail, session.input_session_id);
++      if (!session.directdesk_view_only) session.input = input::alloc(session.mail, session.input_session_id);
+ 
+       session.broadcast_ref = broadcast.ref();
+@@ -2379,4 +2382,5 @@
+       session->launch_session_id = launch_session.id;
+       session->client_cert = launch_session.client_cert;
++      session->directdesk_view_only = launch_session.directdesk_view_only;
+       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
+ 

@@ -1,0 +1,235 @@
+diff --git a/app/backend/nvhttp.h b/app/backend/nvhttp.h
+--- a/app/backend/nvhttp.h
++++ b/app/backend/nvhttp.h
+@@ -140,6 +140,10 @@
+                            QString arguments,
+                            int timeoutMs,
+                            NvLogLevel logLevel = NvLogLevel::NVLL_VERBOSE);
++
++#ifdef Q_OS_WIN32
++    int measureDirectDeskBandwidth();
++#endif
+ 
+     void setServerCert(QSslCertificate serverCert);
+     void setAddress(NvAddress address);
+@@ -185,6 +189,8 @@
+     QUrl m_BaseUrlHttp;
+     QUrl m_BaseUrlHttps;
+ private:
++    QNetworkRequest makeRequest(QUrl baseUrl, const QString& command, const QString& arguments) const;
++
+     void
+     handleSslErrors(QNetworkReply* reply, const QList<QSslError>& errors);
+ 
+diff --git a/app/backend/nvhttp.cpp b/app/backend/nvhttp.cpp
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -5,6 +5,8 @@
+ #include <QUuid>
+ #include <QtNetwork/QNetworkReply>
+ #include <QEventLoop>
++#include <QElapsedTimer>
++#include <QScopedPointer>
+ #include <QTimer>
+ #include <QXmlStreamReader>
+ #include <QSslKey>
+@@ -481,6 +483,99 @@
+     return ret;
+ }
+ 
++QNetworkRequest
++NvHTTP::makeRequest(QUrl baseUrl, const QString& command, const QString& arguments) const
++{
++    // Port must be set
++    Q_ASSERT(baseUrl.port(0) != 0);
++
++    // Build a URL for the request
++    QUrl url(baseUrl);
++    url.setPath("/" + command);
++
++    // Use a placeholder UID for GFE allow them to quit games for each other.
++    url.setQuery("uniqueid=" + (m_UseTrueUid ? IdentityManager::get()->getUniqueId() : "0123456789ABCDEF") +
++                 "&uuid=" + QUuid::createUuid().toRfc4122().toHex() +
++                 ((arguments != nullptr) ? ("&" + arguments) : ""));
++
++    QNetworkRequest request(url);
++
++    // Add our client certificate
++    request.setSslConfiguration(IdentityManager::get()->getSslConfig());
++
++#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
++    // Disable HTTP/2 (GFE 3.22 doesn't like it) and Qt 6 enables it by default
++    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
++#endif
++
++#if QT_VERSION >= QT_VERSION_CHECK(6, 3, 0)
++    // Use fine-grained idle timeouts to avoid calling QNetworkAccessManager::clearAccessCache(),
++    // which tears down the NAM's global thread each time. We must not keep persistent connections
++    // or GFE will puke.
++    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, 0);
++#endif
++    return request;
++}
++
++#ifdef Q_OS_WIN32
++int NvHTTP::measureDirectDeskBandwidth()
++{
++    if (m_ServerCert.isNull()) return 0;
++    constexpr qint64 sampleSize = 1024 * 1024;
++    QNetworkRequest request = makeRequest(m_BaseUrlHttps, "directdesk-sample", {});
++    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++    request.setRawHeader("Accept-Encoding", "identity");
++    QElapsedTimer elapsed;
++    elapsed.start();
++    QScopedPointer<QNetworkReply> reply(m_Nam->get(request));
++    reply->setReadBufferSize(sampleSize);
++    QEventLoop loop;
++    QTimer deadline;
++    deadline.setSingleShot(true);
++    bool expired = false, valid = true;
++    qint64 received = 0;
++    connect(reply.data(), &QNetworkReply::sslErrors, &loop, [&](const QList<QSslError>& errors) {
++        handleSslErrors(reply.data(), errors);
++    });
++    auto readSample = [&]() {
++        if (!reply->bytesAvailable() || !valid) return;
++        const QByteArray encoding = reply->rawHeader("Content-Encoding").toLower();
++        if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200 ||
++            reply->header(QNetworkRequest::ContentLengthHeader).toLongLong() != sampleSize ||
++            (!encoding.isEmpty() && encoding != "identity") || reply->sslConfiguration().peerCertificate() != m_ServerCert) {
++            valid = false;
++            loop.quit();
++            return;
++        }
++        const QByteArray chunk = reply->readAll();
++        if (received + chunk.size() > sampleSize || chunk.count('D') != chunk.size()) {
++            valid = false;
++            loop.quit();
++            return;
++        }
++        // Finish fast links in full. On slower links, time a bounded prefix of
++        // the same fixed sample already served by earlier paired hosts.
++        if (!received && !chunk.isEmpty() && deadline.remainingTime() > 700) deadline.start(700);
++        received += chunk.size();
++    };
++    connect(reply.data(), &QIODevice::readyRead, &loop, readSample);
++    connect(reply.data(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
++    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
++    connect(&deadline, &QTimer::timeout, &loop, [&]() { expired = true; loop.quit(); });
++    deadline.start(1800);
++    if (!reply->isFinished()) loop.exec(QEventLoop::ExcludeUserInputEvents);
++    readSample();
++    const auto ms = qMax<qint64>(1, elapsed.elapsed());
++    const bool complete = reply->isFinished();
++    valid = valid && reply->error() == QNetworkReply::NoError && received >= 16 * 1024 &&
++            (complete ? received == sampleSize : expired);
++    if (!complete) reply->abort();
++    if (!valid) return 0;
++    qInfo().nospace() << "DirectDesk bandwidth sample " << received << " bytes in " << ms << " ms";
++    return int(qMin<qint64>(1000000, received * 8 / ms));
++}
++#endif
++
+ QNetworkReply*
+ NvHTTP::openConnection(QUrl baseUrl,
+                        QString command,
+@@ -488,34 +583,7 @@
+                        int timeoutMs,
+                        NvLogLevel logLevel)
+ {
+-    // Port must be set
+-    Q_ASSERT(baseUrl.port(0) != 0);
+-
+-    // Build a URL for the request
+-    QUrl url(baseUrl);
+-    url.setPath("/" + command);
+-
+-    // Use a placeholder UID for GFE allow them to quit games for each other.
+-    url.setQuery("uniqueid=" + (m_UseTrueUid ? IdentityManager::get()->getUniqueId() : "0123456789ABCDEF") +
+-                 "&uuid=" + QUuid::createUuid().toRfc4122().toHex() +
+-                 ((arguments != nullptr) ? ("&" + arguments) : ""));
+-
+-    QNetworkRequest request(url);
+-
+-    // Add our client certificate
+-    request.setSslConfiguration(IdentityManager::get()->getSslConfig());
+-
+-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+-    // Disable HTTP/2 (GFE 3.22 doesn't like it) and Qt 6 enables it by default
+-    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+-#endif
+-
+-#if QT_VERSION >= QT_VERSION_CHECK(6, 3, 0)
+-    // Use fine-grained idle timeouts to avoid calling QNetworkAccessManager::clearAccessCache(),
+-    // which tears down the NAM's global thread each time. We must not keep persistent connections
+-    // or GFE will puke.
+-    request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, 0);
+-#endif
++    const auto request = makeRequest(baseUrl, command, arguments);
+ 
+     auto sslErrorsConnection = connect(m_Nam, &QNetworkAccessManager::sslErrors, this, &NvHTTP::handleSslErrors);
+     QNetworkReply* reply = m_Nam->get(request);
+@@ -528,7 +596,7 @@
+         QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+     }
+     if (logLevel >= NvLogLevel::NVLL_VERBOSE) {
+-        qInfo() << "Executing request:" << url.toString();
++        qInfo() << "Executing request:" << request.url().toString();
+     }
+     loop.exec(QEventLoop::ExcludeUserInputEvents);
+ 
+@@ -536,7 +604,7 @@
+     if (!reply->isFinished())
+     {
+         if (logLevel >= NvLogLevel::NVLL_ERROR) {
+-            qWarning() << "Aborting timed out request for" << url.toString();
++            qWarning() << "Aborting timed out request for" << request.url().toString();
+         }
+         reply->abort();
+     }
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -43,7 +43,6 @@
+ #ifdef Q_OS_WIN32
+ #include <SDL_syswm.h>
+ #include "deskstatsfooter.h"
+-#include <QElapsedTimer>
+ #endif
+ 
+ #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+@@ -635,15 +634,7 @@
+             if (!ok || id < 0 || id > 9999) return DeskStreamInfo();
+             info.outputs.append(id);
+         }
+-        if (sample) {
+-            QElapsedTimer clock;
+-            clock.start();
+-            const auto bytes = http.openConnectionToString(http.m_BaseUrlHttps, "directdesk-sample", {},
+-                                                            2800, NvHTTP::NVLL_NONE);
+-            const auto ms = qMax<qint64>(1, clock.elapsed());
+-            if (bytes.size() == 1024 * 1024 && bytes.front() == 'D' && bytes.back() == 'D')
+-                info.availableKbps = qMin<qint64>(1000000, bytes.size() * 8LL / ms);
+-        }
++        if (sample) info.availableKbps = http.measureDirectDeskBandwidth();
+     } catch (const std::exception&) {
+         // Older hosts and temporarily slow links still stream with conservative settings.
+     }
+@@ -658,7 +649,7 @@
+         {3840,2160,120,95000}
+     };
+     if (!automatic) return;
+-    const int budget = measured > 0 ? qMax(1000, measured * 2 / 3) : 3000;
++    const int budget = measured > 0 ? qMax(500, measured * 2 / 3) : 3000;
+     const auto* screen = QGuiApplication::primaryScreen();
+     const int maxFps = screen ? qMax(30, qRound(screen->refreshRate())) : 60;
+     const Tier* selected = &tiers[0];
+@@ -675,7 +666,7 @@
+         const auto pixels = qint64(preferences->width) * preferences->height;
+         const int at60 = pixels > 4000000 ? 60000 : pixels > 2100000 ? 35000 : pixels > 1000000 ? 20000 : 8000;
+         const int target = at60 * preferences->fps / 60;
+-        preferences->bitrateKbps = qBound(1000, target, qMax(1000, budget));
++        preferences->bitrateKbps = qBound(500, target, budget);
+     }
+     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DirectDesk sample %d Kbps; selected %dx%d %d FPS, %d Kbps",
+                 measured, preferences->width, preferences->height, preferences->fps, preferences->bitrateKbps);

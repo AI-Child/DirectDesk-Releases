@@ -1,0 +1,13 @@
+--- a/entry/src/main/ets/service/streaming/NvHttp.ets
++++ b/entry/src/main/ets/service/streaming/NvHttp.ets
+@@ -997,7 +997,9 @@
+         try {
+           Logger.debug('NvHttp', `NvHttp: getServerInfo 尝试 HTTPS + 客户端证书（含 frp 重试）`);
+           // 复用通用 helper：超时 + 自定义端口会按 Sunshine 规则 (httpPort - 5) 重试
+-          response = await this.doHttpsRequestWithFrpRetry('serverinfo', { connectTimeout: connectTimeout });
++          const desktopTunnel = likelyOnline && /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address);
++          response = await this.doHttpsRequestWithFrpRetry('serverinfo', desktopTunnel ?
++            { connectTimeout: 20000, transferTimeout: 25000 } : { connectTimeout: connectTimeout });
+         } catch (err) {
+           const errMsg = String(err).toLowerCase();
+           // 存在 cert 错误才降级 HTTP（超时/拒绝/DNS 等矬时错误不降级，避免错误决策）

@@ -1,0 +1,156 @@
+--- a/entry/src/main/ets/components/CustomKeyMenuPanel.ets
++++ b/entry/src/main/ets/components/CustomKeyMenuPanel.ets
+@@ -55,9 +55,9 @@
+           .fontSize(15).fontWeight(FontWeight.Medium).fontColor(OV_TEXT_BRIGHT)
+           .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+         Row({ space: 5 }) {
+-          Circle()
+-            .width(6).height(6)
+-            .fill(this.autoCloseEnabled() ? OV_TEXT_MEDIUM : OV_ACCENT_BLUE)
++          Row() {}
++            .width(6).height(6).borderRadius(3)
++            .backgroundColor(this.autoCloseEnabled() ? OV_TEXT_MEDIUM : OV_ACCENT_BLUE)
+           Text(this.autoCloseEnabled() ? '执行后收起' : '保持展开')
+             .fontSize(11)
+             .fontColor(this.autoCloseEnabled() ? OV_TEXT_MEDIUM : OV_ACCENT_BLUE)
+@@ -125,9 +125,9 @@
+       .layoutWeight(1).width('100%').scrollBar(BarState.Auto)
+ 
+       Row({ space: 6 }) {
+-        Circle()
+-          .width(6).height(6)
+-          .fill(this.autoCloseEnabled() ? OV_ACCENT_BLUE : OV_ACCENT_GOLD)
++        Row() {}
++          .width(6).height(6).borderRadius(3)
++          .backgroundColor(this.autoCloseEnabled() ? OV_ACCENT_BLUE : OV_ACCENT_GOLD)
+         Text(this.autoCloseEnabled() ? '执行后自动收起' : '保持展开 · 点击入口或关闭按钮收起')
+           .fontSize(11).fontColor(OV_TEXT_DIM).maxLines(1)
+           .textOverflow({ overflow: TextOverflow.Ellipsis })
+--- a/entry/src/main/ets/components/AihdrModifier.ets
++++ b/entry/src/main/ets/components/AihdrModifier.ets
+@@ -43,8 +43,17 @@
+   /** HDR 峰值亮度系数 (1.0 = 系统默认) */
+   public brightness: number = 1.0;
+ 
++  private readonly onAxis: (event: AxisEvent) => void;
++
++  constructor(onAxis: (event: AxisEvent) => void) {
++    this.onAxis = onAxis;
++  }
++
+   @Available({ minApiVersion: '24' })
+   applyNormalAttribute(instance: XComponentAttribute): void {
++    if (deviceInfo.sdkApiVersion >= 17) {
++      instance.onAxisEvent(this.onAxis);
++    }
+     if (this.enabled && deviceInfo.sdkApiVersion >= 24) {
+       instance.hdrBrightness(this.brightness);
+     }
+--- a/entry/src/main/ets/components/virtual/VirtualController.ets
++++ b/entry/src/main/ets/components/virtual/VirtualController.ets
+@@ -18,6 +18,7 @@
+ import { DeviceVibrationCoordinator } from '../../service/input/DeviceVibrationCoordinator';
+ import { PreferencesUtil } from '../../utils/PreferencesUtil';
+ import { display } from '@kit.ArkUI';
++import { deviceInfo } from '@kit.BasicServicesKit';
+ 
+ const SCALE_KEY = 'virtual_controller_scale';
+ const OPACITY_KEY = 'virtual_controller_opacity';
+@@ -628,6 +629,20 @@
+ // 封装 VirtualController，设置通过 GameMenuDialog 卡片调整
+ // =============================================================================
+ 
++class ControllerAxisModifier implements AttributeModifier<StackAttribute> {
++  private readonly onAxis: (event: AxisEvent) => void;
++
++  constructor(onAxis: (event: AxisEvent) => void) {
++    this.onAxis = onAxis;
++  }
++
++  applyNormalAttribute(instance: StackAttribute): void {
++    if (deviceInfo.sdkApiVersion >= 17) {
++      instance.onAxisEvent(this.onAxis);
++    }
++  }
++}
++
+ @Component
+ export struct VirtualControllerOverlay {
+   /** 输入事件回调 */
+@@ -638,6 +653,9 @@
+   onUnderlyingTouch: (event: TouchEvent) => void = () => {};
+   onUnderlyingMouse: (event: MouseEvent) => void = () => {};
+   onUnderlyingAxis: (event: AxisEvent) => void = () => {};
++  private readonly axisModifier: ControllerAxisModifier = new ControllerAxisModifier((event: AxisEvent) => {
++    if (this.allowUnderlyingTouch) this.onUnderlyingAxis(event);
++  });
+ 
+   /** 触摸穿透状态（双向 — 外部需读取来控制 XComponent hitTest） */
+   @Link touchPassthrough: boolean;
+@@ -727,9 +745,7 @@
+     .onMouse((event: MouseEvent) => {
+       if (this.allowUnderlyingTouch) this.onUnderlyingMouse(event);
+     })
+-    .onAxisEvent((event: AxisEvent) => {
+-      if (this.allowUnderlyingTouch) this.onUnderlyingAxis(event);
+-    })
++    .attributeModifier(this.axisModifier)
+     // hitTestReady: 父层重渲染触发 ArkUI 重算命中测试区域（opacity 微变不可见）
+     .opacity(this.hitTestReady > 0 ? 1 : 0.99)
+   }
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -302,7 +302,7 @@
+ 
+   // 组件控制器和服务
+   private xComponentController: XComponentController = new XComponentController();
+-  @State aihdrModifier: AihdrModifier = new AihdrModifier();
++  @State aihdrModifier: AihdrModifier = new AihdrModifier((event: AxisEvent) => this.inputHandler.handleAxisEvent(event));
+   private context: common.UIAbilityContext = UI.get().getHostContext() as common.UIAbilityContext;
+   private touchInputHandler: TouchInputHandler = new TouchInputHandler();
+   private windowManager: StreamWindowManager | null = null;
+@@ -1957,7 +1957,7 @@
+         if (this.pageDisposed || this.streamExiting || this.viewModel.isStopping) return;
+         // AIHDR 模式 (sdrToHdrMode===2)：启用系统 AI HDR 修饰器
+         if (streamConfig.sdrToHdrMode === 2 && isAihdrSupported()) {
+-          const m = new AihdrModifier();
++          const m = new AihdrModifier((event: AxisEvent) => this.inputHandler.handleAxisEvent(event));
+           m.enabled = true;
+           m.brightness = this.aihdrModifier.brightness;
+           this.aihdrModifier = m;
+@@ -3066,10 +3066,6 @@
+             // 物理鼠标事件处理 → 委托给输入处理器
+             if (this.desktopInput) this.pointerVisible = false;
+             this.inputHandler.handleMouseEvent(event, this.getUIContext().vp2px(1));
+-          })
+-          .onAxisEvent((event: AxisEvent) => {
+-            // 鼠标滚轮事件处理 → 委托给输入处理器
+-            this.inputHandler.handleAxisEvent(event);
+           })
+           .onAreaChange((_oldArea: Area, newArea: Area) => {
+             // 更新 XComponent 实际渲染尺寸（窗口模式下 '100%' 的实际 vp 值）
+@@ -3440,18 +3436,20 @@
+       Stack() {
+         ForEach(this.ds5TouchIndicators, (indicator: Ds5TouchIndicator) => {
+           Stack() {
+-            Circle()
++            Row() {}
+               .width(42)
+               .height(42)
+-              .fill(indicator.clickPressed ? '#45FFD166' : '#24FFFFFF')
++              .borderRadius(21)
++              .backgroundColor(indicator.clickPressed ? '#45FFD166' : '#24FFFFFF')
+               .border({
+                 width: indicator.clickPressed ? 2.5 : 1.5,
+                 color: indicator.clickPressed ? '#FFF4C15D' : '#CCFFFFFF'
+               })
+-            Circle()
++            Row() {}
+               .width(indicator.clickPressed ? 8 : 5)
+               .height(indicator.clickPressed ? 8 : 5)
+-              .fill(indicator.clickPressed ? '#FFFFD166' : '#E6FFFFFF')
++              .borderRadius(4)
++              .backgroundColor(indicator.clickPressed ? '#FFFFD166' : '#E6FFFFFF')
+           }
+             .width(42)
+             .height(42)

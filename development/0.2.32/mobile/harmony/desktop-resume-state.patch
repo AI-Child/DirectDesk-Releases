@@ -1,0 +1,64 @@
+--- a/entry/src/main/ets/service/streaming/NvHttp.ets
++++ b/entry/src/main/ets/service/streaming/NvHttp.ets
+@@ -1057,8 +1057,27 @@
+    * @param opts.isCancelled 取消检查回调，返回 true 时立即抛出 lastErr
+    * @param opts.onRetry (attempt, maxAttempts, err) → 业务层可上报进度/UI 文案
+    */
++  isAccountTunnel(): boolean {
++    return /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address);
++  }
++
++  async readPairedRunningApp(expectedHost: string): Promise<number> {
++    if (!expectedHost || !this.serverCert || !this.hasCertificateFiles()) {
++      throw new Error('需要先与这台电脑配对。');
++    }
++    const xml = await this.doHttpsRequestWithFrpRetry('serverinfo', { connectTimeout: 20000, transferTimeout: 25000 });
++    const host = XmlUtil.getValue(xml, 'uniqueid', true);
++    const game = XmlUtil.getValue(xml, 'currentgame', true);
++    if (!/<root\b[^>]*\sstatus_code=["']200["']/.test(xml) ||
++        host.toLowerCase() !== expectedHost.toLowerCase() || XmlUtil.getValue(xml, 'PairStatus', true) !== '1' ||
++        !/^\d+$/.test(game) || !Number.isSafeInteger(Number(game))) {
++      throw new Error('无法确认已配对电脑的桌面状态，请重新连接。');
++    }
++    return Number(game);
++  }
++
+   private emptyDesktopTunnelReply(error: Error): boolean {
+-    return /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address) &&
++    return this.isAccountTunnel() &&
+       error.message.toLowerCase().endsWith('server returned nothing (no headers, no data)');
+   }
+ 
+--- a/entry/src/main/ets/service/streaming/StreamingSession.ets
++++ b/entry/src/main/ets/service/streaming/StreamingSession.ets
+@@ -1477,6 +1477,12 @@
+       this.serverGfeVersion = cached.gfeVersion || '';
+       this.serverCodecModeSupport = cached.serverCodecModeSupport || 0;
+       this.cachedCurrentGame = cached.currentGame || 0;
++      if (this.cachedCurrentGame === this.appId && this.appId > 0 && this.nvHttp.isAccountTunnel()) {
++        this.cachedCurrentGame = await this.nvHttp.readPairedRunningApp(this.computerId);
++        if (this.cachedCurrentGame !== 0 && this.cachedCurrentGame !== this.appId) {
++          throw new Error('电脑已经切换到另一个应用，请返回设备列表重新选择。');
++        }
++      }
+       Logger.info('StreamingSession', `串流: 命中 ServerInfo 缓存, currentGame=${this.cachedCurrentGame}, codecSupport=${this.serverCodecModeSupport}`);
+       if (this.stageProgressCallback) {
+         this.stageProgressCallback(0, '正在初始化...');
+@@ -1840,6 +1846,17 @@
+             return;
+           } catch (resumeErr) {
+             if (this.userInitiatedStop) return;
++            if (this.nvHttp.isAccountTunnel()) {
++              const cause = resumeErr instanceof Error ? resumeErr : new Error(String(resumeErr));
++              if (!NvHttp.isTransientNetworkError(cause)) throw cause;
++              const runningApp = await this.nvHttp.readPairedRunningApp(this.computerId);
++              if (this.userInitiatedStop) return;
++              if (runningApp !== 0) {
++                throw new Error('恢复连接没有收到应答，电脑仍有串流应用在运行。请重新连接。');
++              }
++              this.rtspSessionUrl = await this.nvHttp.launchApp(this.appId, launchConfig);
++              return;
++            }
+             Logger.warn('StreamingSession', `恢复失败: ${(resumeErr as Error).message}，尝试重新启动...`);
+           }
+         }

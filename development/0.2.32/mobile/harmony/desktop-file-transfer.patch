@@ -1,0 +1,114 @@
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -54,7 +54,9 @@
+   BUTTON_ACTION_RELEASE
+ } from '../service/streaming/MoonBridge';
+ import { SuperCmd, NvHttp } from '../service/streaming/NvHttp';
+-import { restorePhoneDesktop } from '../service/network/PhoneNetwork';
++import {
++  canSendDesktopFile, cancelDesktopFile, DesktopStreamPath, pollDesktopFile, readDesktopStreamPath, restorePhoneDesktop, selectAndSendDesktopFile
++} from '../service/network/PhoneNetwork';
+ import { VirtualKey, KeyAction, sendShortcutKeys } from '../service/customkey/CustomKeyTypes';
+ import { pointer } from '@kit.InputKit';
+ import { InputInterceptorService } from '../service/input/InputInterceptorService';
+@@ -329,6 +331,11 @@
+   private appName: string = '';
+   @State private desktopInput: boolean = false;
+   @State private toolsRightEdge: boolean = false;
++  @State private desktopFileStatus: string = '';
++  private sendingDesktopFile = false;
++  private sendingFileEndpoint = '';
++  private inboundFileTimer = -1;
++  private checkingInboundFile = false;
+   @State private toolsVerticalFraction: number = 0.42;
+   @State private pointerX: number = 0.5;
+   @State private pointerY: number = 0.5;
+@@ -370,6 +377,8 @@
+   private netSceneLastKey: string = '';
+   
+   aboutToAppear(): void {
++    clearInterval(this.inboundFileTimer);
++    this.inboundFileTimer = setInterval(() => { this.checkInboundDesktopFile(); }, 3500);
+     const params = AppNav.topParams<StreamPageParams>();
+     if (params) {
+       this.computerId = params.computerId;
+@@ -906,7 +915,66 @@
+     }
+   }
+   
++  private desktopFileEndpoint(): string {
++    return ComputerManager.getInstance().getComputer(this.computerId)?.address ?? '';
++  }
++
++  private async handleDesktopFile(): Promise<void> {
++    if (this.sendingDesktopFile) {
++      cancelDesktopFile(this.sendingFileEndpoint);
++      return;
++    }
++    const endpoint = this.desktopFileEndpoint();
++    if (!canSendDesktopFile(endpoint)) return;
++    const active = (): boolean => !this.pageDisposed && !this.streamExiting;
++    this.sendingDesktopFile = true;
++    this.sendingFileEndpoint = endpoint;
++    const prompt = this.getUIContext().getPromptAction();
++    try {
++      const sent = await selectAndSendDesktopFile(endpoint, this.context, active, (status: string): void => {
++        if (!active()) return;
++        if (status === '等待电脑接收' && !this.desktopFileStatus) {
++          prompt.showToast({ message: '请在电脑上确认接收并选择保存位置' });
++        }
++        this.desktopFileStatus = status;
++      });
++      if (sent && active()) prompt.showToast({ message: '文件已保存到电脑' });
++    } catch (err) {
++      if (active()) prompt.showToast({ message: (err as Error).message || '文件发送失败' });
++    } finally {
++      this.sendingDesktopFile = false;
++      this.sendingFileEndpoint = '';
++      this.desktopFileStatus = '';
++    }
++  }
++
++  private async checkInboundDesktopFile(): Promise<void> {
++    if (this.checkingInboundFile || !this.desktopInput || !this.streamWindowFocused || this.streamStartedAtMs <= 0) return;
++    const endpoint = this.desktopFileEndpoint();
++    const active = (): boolean => !this.pageDisposed && !this.streamExiting && this.desktopFileEndpoint() === endpoint;
++    if (!active() || !canSendDesktopFile(endpoint)) return;
++    const prompt = this.getUIContext().getPromptAction();
++    this.checkingInboundFile = true;
++    try {
++      const name = await pollDesktopFile(endpoint, active, async (filename: string, size: number): Promise<boolean> => {
++        const result = await prompt.showDialog({
++          title: '接收电脑发送的文件',
++          message: filename + '\n' + (size < 1024 ? size + ' 字节' : (size / 1024).toFixed(1) + ' KB'),
++          buttons: [{ text: '拒绝', color: '#506780' }, { text: '接收', color: '#2364AC' }]
++        });
++        return result.index === 1;
++      });
++      if (name && active()) prompt.showToast({ message: '文件已收到，可在首页「已接收文件」另存。' });
++    } catch (error) {
++      if (active()) prompt.showToast({ message: (error as Error).message || '文件接收失败' });
++    } finally {
++      this.checkingInboundFile = false;
++    }
++  }
++
+   aboutToDisappear(): void {
++    clearInterval(this.inboundFileTimer);
++    if (this.sendingFileEndpoint) cancelDesktopFile(this.sendingFileEndpoint);
+     Logger.info('StreamPage', 'StreamPage aboutToDisappear - cleaning up');
+ 
+     // 标记销毁：阻止异步启动链路在销毁后重新启用帧率保活
+@@ -3193,6 +3261,12 @@
+             viewportWidth:this.videoViewportWidthVp || this.viewModel.displayInfo.screenWidth,
+             viewportHeight:this.videoViewportHeightVp || this.viewModel.displayInfo.screenHeight,
+             rightEdge:$toolsRightEdge, verticalFraction:$toolsVerticalFraction,
++            fileLabel: this.desktopFileStatus ? this.desktopFileStatus + ' · 取消' :
++              (canSendDesktopFile(this.desktopFileEndpoint()) ? '发送文件' : ''),
++            fileAction: (): void => { this.handleDesktopFile(); },
++            accountRoute: canSendDesktopFile(this.desktopFileEndpoint()),
++            readPath: (playerRTT: number): Promise<DesktopStreamPath> =>
++              readDesktopStreamPath(this.desktopFileEndpoint(), playerRTT),
+             readLatency: (): number => this.viewModel.getSession()?.getStats().networkLatency ?? 0,
+             keyboard:(system:boolean) => {
+               this.touchInputHandler.cancelActiveInput();

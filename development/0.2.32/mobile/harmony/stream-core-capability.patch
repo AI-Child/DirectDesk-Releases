@@ -1,0 +1,24 @@
+--- a/entry/src/main/ets/service/streaming/NvHttp.ets
++++ b/entry/src/main/ets/service/streaming/NvHttp.ets
+@@ -8,6 +8,7 @@
+  * (at your option) any later version.
+  */
+ 
++import nativeLib from 'libmoonlight_nativelib.so';
+ import { common } from '@kit.AbilityKit';
+ import { fileIo } from '@kit.CoreFileKit';
+ import { http } from '@kit.NetworkKit';
+@@ -1553,7 +1554,12 @@
+       params.push(`customScreenMode=${config.screenCombinationMode}`);
+     }
+ 
+-    Logger.info('NvHttp', `NvHttp: buildLaunchQuery: ${params.join('&')}`);
++    // Use the capability of the installed native core for both launch and resume.
++    // The query also contains session key material; never write it to the log.
++    const extension: string | null = nativeLib.getLaunchUrlQueryParameters() as string | null;
++    if (typeof extension === 'string' && /^&corever=[0-9]+$/.test(extension)) {
++      params.push(extension.substring(1));
++    }
+     return params.join('&');
+   }
+ 

@@ -1,0 +1,117 @@
+diff --git a/src/directdesk/adaptive_frame_rate.h b/src/directdesk/adaptive_frame_rate.h
+--- a/src/directdesk/adaptive_frame_rate.h
++++ b/src/directdesk/adaptive_frame_rate.h
+@@ -4,6 +4,8 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
++#include <deque>
++#include <utility>
+ 
+ namespace directdesk {
+   // One controller per opted-in stream. The control thread receives authenticated
+@@ -31,14 +33,43 @@
+       }
+       ++burst_count_;
+       const int current = target();
+-      if (burst_count_ < 3 || current <= 30 || now - changed_ < std::chrono::seconds(3)) return false;
+-      return change(current > 60 ? 60 : 30, now);
++      if (burst_count_ < 3 || current <= 15 || now - changed_ < std::chrono::seconds(3)) return false;
++      return reduce(now);
++    }
++
++    // lastReceiveTime advances on an ENet ACK. Repeated control pings may
++    // carry the same smoothed RTT and must not count as independent samples.
++    bool observe_rtt(std::uint32_t acknowledged, std::uint32_t rtt_ms, time_point now = clock::now()) {
++      if (!acknowledged || acknowledged == last_ack_ || !rtt_ms) return false;
++      last_ack_ = acknowledged;
++      last_ack_seen_ = now;
++      while (!rtt_floor_.empty() && now - rtt_floor_.front().first > std::chrono::seconds(45))
++        rtt_floor_.pop_front();
++      while (!rtt_floor_.empty() && rtt_floor_.back().second >= rtt_ms) rtt_floor_.pop_back();
++      rtt_floor_.emplace_back(now, rtt_ms);
++      const auto floor = rtt_floor_.front().second;
++      if (rtt_ms - floor < std::max(35u, floor / 3)) {
++        delayed_samples_ = 0;
++        return false;
++      }
++      if (delayed_samples_ == 0 || now - last_delay_ > std::chrono::seconds(2)) {
++        delay_started_ = now;
++        delayed_samples_ = 0;
++      }
++      ++delayed_samples_;
++      last_delay_ = now;
++      if (delayed_samples_ < 3 || now - delay_started_ < std::chrono::milliseconds(700) ||
++          now - changed_ < std::chrono::seconds(3) || target() <= 15) return false;
++      delayed_samples_ = 0;
++      return reduce(now);
+     }
+ 
+     bool healthy_ping(time_point now = clock::now()) {
+       const int current = target();
+-      if (current >= maximum_ || now - std::max(changed_, last_loss_) < std::chrono::seconds(15)) return false;
+-      return change(current < 60 ? std::min(60, maximum_) : maximum_, now);
++      if (current >= maximum_ || delayed_samples_ || (last_ack_ && now - last_ack_seen_ > std::chrono::seconds(2)) ||
++          now - std::max({changed_, last_loss_, last_delay_}) < std::chrono::seconds(15)) return false;
++      const int next = current < 30 ? 30 : current < 60 ? 60 : maximum_;
++      return change(std::min(next, maximum_), now);
+     }
+ 
+     bool encode_frame(bool recovery_frame, time_point now = clock::now()) {
+@@ -60,6 +91,11 @@
+     }
+ 
+   private:
++    bool reduce(time_point now) {
++      const int current = target();
++      return change(current > 60 ? 60 : current > 30 ? 30 : 15, now);
++    }
++
+     bool change(int fps, time_point now) {
+       target_.store(fps, std::memory_order_relaxed);
+       changed_ = now;
+@@ -69,6 +105,12 @@
+     const int maximum_;
+     std::atomic<int> target_;
+     time_point changed_, last_loss_ {}, burst_start_ {};
++    // Monotonic minimum over recent samples; changing networks eventually
++    // establishes a new baseline without treating a fixed distance as a queue.
++    std::deque<std::pair<time_point, std::uint32_t>> rtt_floor_;
++    std::uint32_t last_ack_ = 0;
++    unsigned int delayed_samples_ = 0;
++    time_point delay_started_ {}, last_delay_ {}, last_ack_seen_ {};
+     bool have_frame_ = false;
+     std::uint32_t last_frame_ = 0;
+     unsigned int burst_count_ = 0;
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1306,7 +1306,7 @@
+     }
+ 
+     if (session.directdesk_auto_fps && session.rtsp_cipher && !session.client_cert.empty() &&
+-        config.controlProtocolType == 13 && config.monitor.framerate > 30) {
++        config.controlProtocolType == 13 && config.monitor.framerate >= 30) {
+       config.monitor.auto_fps = std::make_shared<directdesk::adaptive_frame_rate>(config.monitor.framerate);
+       BOOST_LOG(info) << "DirectDesk automatic frame rate enabled, ceiling " << config.monitor.framerate;
+     }
+diff --git a/src/stream.cpp b/src/stream.cpp
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1214,8 +1214,14 @@
+     });
+     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
+       const auto &rate = session->config.monitor.auto_fps;
+-      if (rate && session->state.load() == session::state_e::RUNNING && rate->healthy_ping()) {
+-        BOOST_LOG(info) << "DirectDesk automatic frame rate " << rate->target() << " after stable feedback";
++      const auto peer = session->control.peer;
++      if (rate && peer && session->state.load() == session::state_e::RUNNING) {
++        if (rate->observe_rtt(peer->lastReceiveTime, peer->roundTripTime)) {
++          BOOST_LOG(info) << "DirectDesk automatic frame rate " << rate->target()
++                          << " after sustained control delay, RTT " << peer->roundTripTime << " ms";
++        } else if (rate->healthy_ping()) {
++          BOOST_LOG(info) << "DirectDesk automatic frame rate " << rate->target() << " after stable feedback";
++        }
+       }
+       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+     });

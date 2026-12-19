@@ -1,0 +1,32 @@
+diff --git a/src/network.cpp b/src/network.cpp
+--- a/src/network.cpp
++++ b/src/network.cpp
+@@ -220,10 +220,12 @@
+ 
+     // Maximum of 128 clients, which should be enough for anyone
+     auto host = host_t {enet_host_create(af == IPV4 ? AF_INET : AF_INET6, &addr, 128, 0, 0, 0)};
+ 
+-    // Enable opportunistic QoS tagging (automatically disables if the network appears to drop tagged packets)
+-    enet_socket_set_option(host->socket, ENET_SOCKOPT_QOS, 1);
++    if (host) {
++      // Enable opportunistic QoS tagging (automatically disables if the network appears to drop tagged packets)
++      enet_socket_set_option(host->socket, ENET_SOCKOPT_QOS, 1);
++    }
+ 
+     return host;
+   }
+ 
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1316,8 +1316,10 @@
+     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
+       BOOST_LOG(error) << "Failed to start a streaming session"sv;
+ 
+       server->remove(stream_session);
++      // This launch cannot proceed, so the next connection needs its own keys.
++      server->session_clear(session.id);
+       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
+       return;
+     }
+ 

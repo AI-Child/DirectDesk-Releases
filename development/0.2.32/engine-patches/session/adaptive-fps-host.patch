@@ -1,0 +1,252 @@
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -475,6 +475,7 @@
+     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
+ 
+     launch_session->host_audio = host_audio;
++    launch_session->directdesk_auto_fps = get_arg(args, "directdeskAutoFps", "0") == "1";
+     std::stringstream mode = std::stringstream(get_arg(args, "mode", "0x0x0"));
+     // Split mode by the char "x", to populate width/height/fps
+     int x = 0;
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -28,6 +28,7 @@
+ #include "logging.h"
+ #include "network.h"
+ #include "rtsp.h"
++#include "directdesk/adaptive_frame_rate.h"
+ #include "stream.h"
+ #include "sync.h"
+ #include "video.h"
+@@ -1304,6 +1305,11 @@
+       return;
+     }
+ 
++    if (session.directdesk_auto_fps && session.rtsp_cipher && !session.client_cert.empty() &&
++        config.controlProtocolType == 13 && config.monitor.framerate > 30) {
++      config.monitor.auto_fps = std::make_shared<directdesk::adaptive_frame_rate>(config.monitor.framerate);
++      BOOST_LOG(info) << "DirectDesk automatic frame rate enabled, ceiling " << config.monitor.framerate;
++    }
+     auto stream_session = stream::session::alloc(config, session);
+     server->insert(stream_session);
+ 
+diff --git a/src/rtsp.h b/src/rtsp.h
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -27,6 +27,7 @@
+     uint32_t control_connect_data;  ///< Client-provided token used when connecting the control channel.
+ 
+     bool host_audio;  ///< Whether host audio should be played locally.
++    bool directdesk_auto_fps = false;
+     std::string unique_id;  ///< Moonlight client unique identifier for this launch request.
+     int width;  ///< Frame or display width in pixels.
+     int height;  ///< Frame or display height in pixels.
+diff --git a/src/stream.cpp b/src/stream.cpp
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -25,6 +25,7 @@
+ // local includes
+ #include "config.h"
+ #include "display_device.h"
++#include "directdesk/adaptive_frame_rate.h"
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
+@@ -1195,7 +1196,27 @@
+   }
+ 
+   void controlBroadcastThread(control_server_t *server) {
++    // Moonlight already reports final per-frame FEC counts over the encrypted
++    // control channel. Successfully repaired losses should keep full cadence.
++    server->map(SS_FRAME_FEC_PTYPE, [](session_t *session, const std::string_view &payload) {
++      const auto &rate = session->config.monitor.auto_fps;
++      if (!rate || session->state.load() != session::state_e::RUNNING || payload.size() != sizeof(SS_FRAME_FEC_STATUS)) return;
++      SS_FRAME_FEC_STATUS status {};
++      std::memcpy(&status, payload.data(), sizeof(status));
++      const auto data = util::endian::big(status.totalDataPackets);
++      const auto parity = util::endian::big(status.totalParityPackets);
++      const auto got_data = util::endian::big(status.receivedDataPackets);
++      const auto got_parity = util::endian::big(status.receivedParityPackets);
++      if (data && got_data <= data && got_parity <= parity && got_data + got_parity < data &&
++          rate->lost(util::endian::big(status.frameIndex))) {
++        BOOST_LOG(info) << "DirectDesk automatic frame rate " << rate->target() << " after unrecovered frames";
++      }
++    });
+     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
++      const auto &rate = session->config.monitor.auto_fps;
++      if (rate && session->state.load() == session::state_e::RUNNING && rate->healthy_ping()) {
++        BOOST_LOG(info) << "DirectDesk automatic frame rate " << rate->target() << " after stable feedback";
++      }
+       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+     });
+ 
+diff --git a/src/video.cpp b/src/video.cpp
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -35,6 +35,7 @@
+ #include "platform/common.h"
+ #include "sync.h"
+ #include "video.h"
++#include "directdesk/adaptive_frame_rate.h"
+ 
+ #ifdef _WIN32
+ extern "C" {
+@@ -2453,10 +2454,12 @@
+ 
+     while (true) {
+       bool requested_idr_frame = false;
++      bool recovering_references = false;
+ 
+       while (invalidate_ref_frames_events->peek()) {
+         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
+           session->invalidate_ref_frames(frames->first, frames->second);
++          recovering_references = true;
+         }
+       }
+ 
+@@ -2498,6 +2501,9 @@
+         break;
+       }
+ 
++      if (config.auto_fps && !config.auto_fps->encode_frame(requested_idr_frame || recovering_references || frame_nr == 1)) {
++        continue;
++      }
+       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+         return;
+@@ -2776,7 +2782,8 @@
+             continue;
+           }
+ 
+-          if (ctx->idr_events->peek()) {
++          const bool needs_idr = ctx->idr_events->peek();
++          if (needs_idr) {
+             pos->session->request_idr_frame();
+             ctx->idr_events->pop();
+           }
+@@ -2793,6 +2800,12 @@
+             frame_timestamp = img->frame_timestamp;
+           }
+ 
++          // Convert even a skipped update so a desktop that becomes static
++          // can still deliver its final changed pixels on the next encode.
++          if (ctx->config.auto_fps && !ctx->config.auto_fps->encode_frame(needs_idr || ctx->frame_nr == 1)) {
++            ++pos;
++            continue;
++          }
+           if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp)) {
+             BOOST_LOG(error) << "Could not encode video packet"sv;
+             ctx->shutdown_event->raise(true);
+diff --git a/src/video.h b/src/video.h
+--- a/src/video.h
++++ b/src/video.h
+@@ -6,6 +6,7 @@
+ 
+ // standard includes
+ #include <chrono>
++#include <memory>
+ #include <string_view>
+ 
+ // local includes
+@@ -20,6 +21,8 @@
+ }
+ 
+ struct AVPacket;
++
++namespace directdesk { class adaptive_frame_rate; }
+ 
+ namespace video {
+ 
+@@ -39,6 +42,7 @@
+     int dynamicRange;  ///< Encoding color depth: 0 = 8-bit, 1 = 10-bit.
+     int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
+     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
++    std::shared_ptr<directdesk::adaptive_frame_rate> auto_fps {};
+   };
+ 
+   namespace amf {
+diff --git a/src/directdesk/adaptive_frame_rate.h b/src/directdesk/adaptive_frame_rate.h
+new file mode 100644
+--- /dev/null
++++ b/src/directdesk/adaptive_frame_rate.h
+@@ -0,0 +1,78 @@
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace directdesk {
++  // One controller per opted-in stream. The control thread receives authenticated
++  // loss reports. Only the encoder thread touches the output frame schedule.
++  class adaptive_frame_rate {
++  public:
++    using clock = std::chrono::steady_clock;
++    using time_point = clock::time_point;
++
++    explicit adaptive_frame_rate(int maximum, time_point now = clock::now()):
++        maximum_(maximum), target_(maximum), changed_(now) {}
++
++    int target() const { return target_.load(std::memory_order_relaxed); }
++
++    // A multi-block frame may produce repeated or reordered reports.
++    // Count each lost frame once, including across the 32-bit frame counter rollover.
++    bool lost(std::uint32_t frame, time_point now = clock::now()) {
++      if (have_frame_ && (frame == last_frame_ || frame - last_frame_ >= 0x80000000u)) return false;
++      have_frame_ = true;
++      last_frame_ = frame;
++      last_loss_ = now;
++      if (burst_count_ == 0 || now - burst_start_ > std::chrono::seconds(2)) {
++        burst_start_ = now;
++        burst_count_ = 0;
++      }
++      ++burst_count_;
++      const int current = target();
++      if (burst_count_ < 3 || current <= 30 || now - changed_ < std::chrono::seconds(3)) return false;
++      return change(current > 60 ? 60 : 30, now);
++    }
++
++    bool healthy_ping(time_point now = clock::now()) {
++      const int current = target();
++      if (current >= maximum_ || now - std::max(changed_, last_loss_) < std::chrono::seconds(15)) return false;
++      return change(current < 60 ? std::min(60, maximum_) : maximum_, now);
++    }
++
++    bool encode_frame(bool recovery_frame, time_point now = clock::now()) {
++      const int fps = target();
++      if (fps >= maximum_) {
++        scheduled_fps_ = 0;
++        return true;
++      }
++      const auto period = std::chrono::nanoseconds(1000000000 / fps);
++      if (recovery_frame || fps != scheduled_fps_ || now >= next_frame_ + period) {
++        scheduled_fps_ = fps;
++        next_frame_ = now + period;
++        return true;
++      }
++      // A little capture jitter must not turn a 30 FPS target into 20 FPS.
++      if (now + std::chrono::milliseconds(1) < next_frame_) return false;
++      next_frame_ += period;
++      return true;
++    }
++
++  private:
++    bool change(int fps, time_point now) {
++      target_.store(fps, std::memory_order_relaxed);
++      changed_ = now;
++      burst_count_ = 0;
++      return true;
++    }
++    const int maximum_;
++    std::atomic<int> target_;
++    time_point changed_, last_loss_ {}, burst_start_ {};
++    bool have_frame_ = false;
++    std::uint32_t last_frame_ = 0;
++    unsigned int burst_count_ = 0;
++    int scheduled_fps_ = 0;
++    time_point next_frame_ {};
++  };
++}

@@ -1,0 +1,56 @@
+diff --git a/app/backend/nvhttp.cpp b/app/backend/nvhttp.cpp
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -10,6 +10,7 @@
+ #include <QScopedPointer>
+ #include <QTimer>
+ #include <QXmlStreamReader>
++#include <QHostAddress>
+ #include <QSslKey>
+ #include <QImageReader>
+ #include <QtEndian>
+@@ -304,12 +305,39 @@
+ 
+ QVector<NvApp>
+ NvHTTP::getAppList()
+ {
+-    QString appxml = openConnectionToString(m_BaseUrlHttps,
+-                                            "applist",
+-                                            nullptr,
+-                                            REQUEST_TIMEOUT_MS,
+-                                            NvLogLevel::NVLL_ERROR);
++    const auto readList = [this](int timeoutMs) {
++        return openConnectionToString(m_BaseUrlHttps, "applist", nullptr,
++                                      timeoutMs, NvLogLevel::NVLL_ERROR);
++    };
++    const QHostAddress bridge(QString::fromUtf8(qgetenv("DIRECTDESK_ACCOUNT_ADDRESS")));
++    const bool pairedAccountBridge = qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" &&
++        !m_ServerCert.isNull() && m_BaseUrlHttps.scheme() == QStringLiteral("https") &&
++        bridge.isLoopback() && bridge == QHostAddress(m_BaseUrlHttps.host());
++
++    QElapsedTimer elapsed;
++    if (pairedAccountBridge) {
++        elapsed.start();
++    }
++
++    QString appxml;
++    try {
++        appxml = readList(REQUEST_TIMEOUT_MS);
++    } catch (const QtNetworkReplyException& error) {
++        if (!pairedAccountBridge || QCoreApplication::closingDown() ||
++            (error.getError() != QNetworkReply::RemoteHostClosedError &&
++             error.getError() != QNetworkReply::UnknownNetworkError)) {
++            throw;
++        }
++        const qint64 remaining = REQUEST_TIMEOUT_MS - elapsed.elapsed();
++        if (remaining <= 0) {
++            throw;
++        }
++        // This authenticated HTTPS GET is read-only. Try it once more within
++        // the original deadline after the local forwarding connection breaks.
++        qInfo() << "DirectDesk retrying interrupted app list request";
++        appxml = readList(static_cast<int>(remaining));
++    }
+     verifyResponseStatus(appxml);
+ 
+     QXmlStreamReader xmlReader(appxml);

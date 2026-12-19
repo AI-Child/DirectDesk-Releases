@@ -1,0 +1,35 @@
+diff --git a/app/backend/computermanager.cpp b/app/backend/computermanager.cpp
+--- a/app/backend/computermanager.cpp
++++ b/app/backend/computermanager.cpp
+@@ -8,6 +8,7 @@
+ #include <QThread>
+ #include <QThreadPool>
+ #include <QCoreApplication>
++#include <QHostAddress>
+ #include <QRandomGenerator>
+ 
+ #define SER_HOSTS "hosts"
+@@ -373,7 +374,12 @@ void ComputerManager::startPolling()
+         return;
+     }
+ 
+-    if (m_Prefs->enableMdns) {
++    // The account launcher already resolved this peer and provided its local
++    // forwarding address. Only the ordinary LAN viewer needs mDNS discovery.
++    const QHostAddress bridgeAddress(QString::fromLatin1(qgetenv("DIRECTDESK_ACCOUNT_ADDRESS")));
++    const bool accountBridge = qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" && bridgeAddress.isLoopback();
++
++    if (m_Prefs->enableMdns && !accountBridge) {
+         // Start an MDNS query for GameStream hosts
+         m_MdnsServer.reset(new QMdnsEngine::Server());
+         m_MdnsBrowser = new QMdnsEngine::Browser(m_MdnsServer.data(), "_nvstream._tcp.local.");
+@@ -387,6 +393,9 @@ void ComputerManager::startPolling()
+             m_PendingResolution.append(pendingComputer);
+         });
+     }
++    else if (accountBridge) {
++        qInfo() << "DirectDesk account bridge: mDNS discovery skipped";
++    }
+     else {
+         qWarning() << "mDNS is disabled by user preference";
+     }

@@ -1,0 +1,228 @@
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -40,6 +40,10 @@
+ #include <QGuiApplication>
+ #include <QCursor>
+ #include <QScreen>
++#ifdef Q_OS_WIN32
++#include <SDL_syswm.h>
++#include <QElapsedTimer>
++#endif
+ 
+ #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+ #include <QQuickOpenGLUtils>
+@@ -596,9 +600,93 @@
+     SDL_DestroyMutex(m_DecoderLock);
+ }
+ 
++#ifdef Q_OS_WIN32
++namespace {
++struct DeskStreamInfo {
++    QVector<int> outputs;
++    int availableKbps = 0;
++};
++
++// Only certificates already trusted by Moonlight may supply capabilities or a bandwidth sample.
++DeskStreamInfo readDeskStreamInfo(NvComputer* computer, bool sample) {
++    DeskStreamInfo info;
++    if (computer->serverCert.isNull()) return info;
++    try {
++        NvHTTP http(computer);
++        const auto description = http.openConnectionToString(http.m_BaseUrlHttps, "directdesk-info", {},
++                                                              2500, NvHTTP::NVLL_NONE);
++        const auto lines = description.trimmed().split('\n');
++        if (description.size() > 512 || lines.value(0) != "DD1") return info;
++        for (int i = 1; i < lines.size() && i <= 13; ++i) {
++            bool ok;
++            const int id = lines[i].toInt(&ok);
++            if (!ok || id < 0 || id > 9999) return DeskStreamInfo();
++            info.outputs.append(id);
++        }
++        if (sample) {
++            QElapsedTimer clock;
++            clock.start();
++            const auto bytes = http.openConnectionToString(http.m_BaseUrlHttps, "directdesk-sample", {},
++                                                            2800, NvHTTP::NVLL_NONE);
++            const auto ms = qMax<qint64>(1, clock.elapsed());
++            if (bytes.size() == 1024 * 1024 && bytes.front() == 'D' && bytes.back() == 'D')
++                info.availableKbps = qMin<qint64>(1000000, bytes.size() * 8LL / ms);
++        }
++    } catch (const std::exception&) {
++        // Older hosts and temporarily slow links still stream with conservative settings.
++    }
++    return info;
++}
++
++void configureDeskStream(StreamingPreferences* preferences, int automatic, int measured) {
++    struct Tier { int w, h, fps, rate; };
++    static const Tier tiers[] = {
++        {1280,720,30,3000}, {1280,720,60,6500}, {1920,1080,30,9500},
++        {1920,1080,60,18000}, {2560,1440,60,32000}, {3840,2160,60,55000},
++        {3840,2160,120,95000}
++    };
++    if (!automatic) return;
++    const int budget = measured > 0 ? qMax(1000, measured * 2 / 3) : 3000;
++    const auto* screen = QGuiApplication::primaryScreen();
++    const int maxFps = screen ? qMax(30, qRound(screen->refreshRate())) : 60;
++    const Tier* selected = &tiers[0];
++    for (const auto& tier : tiers) {
++        if (tier.rate <= budget && (!(automatic & 2) || tier.fps <= maxFps + 1))
++            selected = &tier;
++    }
++    if (automatic & 1) {
++        preferences->width = selected->w;
++        preferences->height = selected->h;
++    }
++    if (automatic & 2) preferences->fps = selected->fps;
++    if (automatic & 4) {
++        const auto pixels = qint64(preferences->width) * preferences->height;
++        const int at60 = pixels > 4000000 ? 60000 : pixels > 2100000 ? 35000 : pixels > 1000000 ? 20000 : 8000;
++        const int target = at60 * preferences->fps / 60;
++        preferences->bitrateKbps = qBound(1000, target, qMax(1000, budget));
++    }
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DirectDesk sample %d Kbps; selected %dx%d %d FPS, %d Kbps",
++                measured, preferences->width, preferences->height, preferences->fps, preferences->bitrateKbps);
++}
++
++// The paired DD1 host consumes this vendor flag before OS keyboard processing.
++void switchDeskOutput(int index) {
++    LiSendKeyboardEvent2(index + 1, KEY_ACTION_DOWN, 0, 0x40);
++}
++}
++#endif
++
+ bool Session::initialize(QQuickWindow* qtWindow)
+ {
+     m_QtWindow = qtWindow;
++#ifdef Q_OS_WIN32
++    if (qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1) {
++        const int automatic = qEnvironmentVariableIntValue("DIRECTDESK_AUTO_FIELDS") & 7;
++        const auto capabilities = readDeskStreamInfo(m_Computer, automatic != 0);
++        m_DeskOutputs = capabilities.outputs;
++        configureDeskStream(m_Preferences, automatic, capabilities.availableKbps);
++    }
++#endif
+ 
+ #ifdef Q_OS_DARWIN
+     if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {
+@@ -1960,10 +2048,50 @@
+     // Switch to async logging mode when we enter the SDL loop
+     StreamUtils::enterAsyncLoggingMode();
+ 
++#ifdef Q_OS_WIN32
++    HWND deskWindow = nullptr;
++    Uint32 deskPoll = 0;
++    if (qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1) {
++        SDL_SysWMinfo info {};
++        SDL_VERSION(&info.version);
++        if (SDL_GetWindowWMInfo(m_Window, &info)) {
++            deskWindow = info.info.win.window;
++            for (int i = 0; i < m_DeskOutputs.size(); ++i) {
++                const auto name = QStringLiteral("DirectDesk.Output.%1").arg(i + 1).toStdWString();
++                SetPropW(deskWindow, name.c_str(), reinterpret_cast<HANDLE>(quintptr(m_DeskOutputs[i] + 1)));
++            }
++            SetPropW(deskWindow, L"DirectDesk.Session", reinterpret_cast<HANDLE>(1));
++        }
++    }
++#endif
+     // Hijack this thread to be the SDL main thread. We have to do this
+     // because we want to suspend all Qt processing until the stream is over.
+     SDL_Event event;
+     for (;;) {
++#ifdef Q_OS_WIN32
++        const Uint32 deskNow = SDL_GetTicks();
++        if (deskWindow && deskNow - deskPoll >= 150) {
++            deskPoll = deskNow;
++            const auto action = reinterpret_cast<quintptr>(RemovePropW(deskWindow, L"DirectDesk.Action"));
++            if (action == 100) {
++                m_OverlayManager.setOverlayState(Overlay::OverlayDebug, !m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug));
++            } else if (action > 0 && action <= static_cast<quintptr>(m_DeskOutputs.size())) {
++                switchDeskOutput(static_cast<int>(action - 1));
++            }
++            SetPropW(deskWindow, L"DirectDesk.Stats", reinterpret_cast<HANDLE>(
++                quintptr(m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug) ? 2 : 1)));
++            SetPropW(deskWindow, L"DirectDesk.FrameSize", reinterpret_cast<HANDLE>(quintptr(m_DeskSize.loadRelaxed())));
++            SetPropW(deskWindow, L"DirectDesk.Fps10", reinterpret_cast<HANDLE>(quintptr(m_DeskFps.loadRelaxed() + 1)));
++            SetPropW(deskWindow, L"DirectDesk.Color", reinterpret_cast<HANDLE>(quintptr(m_DeskColor.loadRelaxed())));
++            SetPropW(deskWindow, L"DirectDesk.Mbps10", reinterpret_cast<HANDLE>(quintptr(m_DeskRate.loadRelaxed() + 1)));
++            uint32_t rtt, variance;
++            if (LiGetEstimatedRttInfo(&rtt, &variance)) {
++                SetPropW(deskWindow, L"DirectDesk.Rtt", reinterpret_cast<HANDLE>(quintptr(qMin(rtt, 60000u) + 1)));
++            } else {
++                RemovePropW(deskWindow, L"DirectDesk.Rtt");
++            }
++        }
++#endif
+ #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
+         // SDL 2.0.18 has a proper wait event implementation that uses platform
+         // support to block on events rather than polling on Windows, macOS, X11,
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -1,3 +1,4 @@
++#include <QAtomicInt>
+ #pragma once
+ 
+ #include <QSemaphore>
+@@ -106,6 +107,14 @@
+     Q_INVOKABLE void interrupt();
+     Q_PROPERTY(QStringList launchWarnings MEMBER m_LaunchWarnings NOTIFY launchWarningsChanged);
+ 
++#ifdef Q_OS_WIN32
++    void updateDeskStats(int width, int height, int fps10, int color, int mbps10) {
++        m_DeskSize.storeRelaxed((width << 16) | height);
++        m_DeskFps.storeRelaxed(fps10);
++        m_DeskColor.storeRelaxed(color);
++        m_DeskRate.storeRelaxed(mbps10);
++    }
++#endif
+     static
+     void getDecoderInfo(SDL_Window* window,
+                         bool& isHardwareAccelerated, bool& isFullScreenOnly,
+@@ -251,6 +260,10 @@
+     AUDIO_RENDERER_CALLBACKS m_AudioCallbacks;
+     NvComputer* m_Computer;
+     NvApp m_App;
++#ifdef Q_OS_WIN32
++    QVector<int> m_DeskOutputs;
++    QAtomicInt m_DeskSize {0}, m_DeskFps {0}, m_DeskColor {0}, m_DeskRate {0};
++#endif
+     SDL_Window* m_Window;
+     IVideoDecoder* m_VideoDecoder;
+     SDL_mutex* m_DecoderLock;
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -2121,15 +2121,31 @@
+     // Flip stats windows roughly every second
+     if (LiGetMicroseconds() > m_ActiveWndVideoStats.measurementStartUs + 1000000) {
+         // Update overlay stats if it's enabled
+-        if (Session::get()->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug)) {
++        const bool overlay = Session::get()->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug);
++#ifdef Q_OS_WIN32
++        static const bool deskStats = qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1;
++#else
++        const bool deskStats = false;
++#endif
++        if (overlay || deskStats) {
+             VIDEO_STATS lastTwoWndStats = {};
+             addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
+             addVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
+ 
+-            stringifyVideoStats(lastTwoWndStats,
++#ifdef Q_OS_WIN32
++            if (deskStats && m_VideoDecoderCtx && m_VideoDecoderCtx->width > 0 && m_VideoDecoderCtx->height > 0) {
++                const int color = (m_VideoFormat & VIDEO_FORMAT_MASK_10BIT ? 2 : 1) |
++                    (m_VideoFormat & VIDEO_FORMAT_MASK_YUV444 ? 4 : 0) | (LiGetCurrentHostDisplayHdrMode() ? 8 : 0);
++                Session::get()->updateDeskStats(m_VideoDecoderCtx->width, m_VideoDecoderCtx->height,
++                        qRound(lastTwoWndStats.renderedFps * 10), color, qRound(m_BwTracker.GetAverageMbps() * 10));
++            }
++#endif
++            if (overlay) {
++                stringifyVideoStats(lastTwoWndStats,
+                                 Session::get()->getOverlayManager().getOverlayText(Overlay::OverlayDebug),
+                                 Session::get()->getOverlayManager().getOverlayMaxTextLength());
+-            Session::get()->getOverlayManager().setOverlayTextUpdated(Overlay::OverlayDebug);
++                Session::get()->getOverlayManager().setOverlayTextUpdated(Overlay::OverlayDebug);
++            }
+         }
+ 
+         // Accumulate these values into the global stats

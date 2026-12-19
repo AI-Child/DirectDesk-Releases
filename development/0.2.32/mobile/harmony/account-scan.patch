@@ -1,0 +1,52 @@
+--- a/entry/src/main/ets/pages/PcListPageV2.ets
++++ b/entry/src/main/ets/pages/PcListPageV2.ets
+@@ -28,6 +28,7 @@
+ import { ComputerMenuHelper, ComputerMenuCallbacks } from '../viewmodel/ComputerMenuHelper';
+ import { PcListActions, PcListUICallbacks } from '../viewmodel/PcListActions';
+ import { PairingManager, PairState as PMPairState } from '../service/network/PairingManager';
++import { accountDeviceCode, verificationPage } from '../service/network/AccountLoginCode';
+ import { QrShareService } from '../service/network/QrShareService';
+ import { CustomKeyStore } from '../service/customkey/CustomKeyStore';
+ import { PcListTitleBar, TitleBarConfig } from '../components/PcListTitleBar';
+@@ -880,7 +881,30 @@
+ 
+     // 检测 moonlight://pair URL（Sunshine QR 配对）
+     const trimmed = result.trim();
+-    Logger.info('PcListPageV2', `[Scan] 扫码结果 (${trimmed.length}字符): ${trimmed.substring(0, 100)}`);
++    if (/^https?:/i.test(trimmed)) {
++      const code = accountDeviceCode(result);
++      if (!code) {
++        ToastQueue.show({ message: '这不是 DirectDesk 支持的账号登录码', duration: 2000 });
++        return;
++      }
++      this.showConfirmDialog({
++        title: '帮另一台设备登录',
++        message: `请核对待登录设备上的验证码：${code}。一致后，前往账号服务确认登录。`,
++        confirmButton: {
++          text: '核对一致，继续',
++          onClick: async () => {
++            try {
++              const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
++              await context.openLink(verificationPage(code));
++            } catch {
++              ToastQueue.show({ message: '无法打开账号验证页，请重试', duration: 2000 });
++            }
++          }
++        },
++        cancelButton: { text: '取消', onClick: () => {} }
++      });
++      return;
++    }
+     if (trimmed.startsWith('moonlight://pair')) {
+       await this.handleQrPairing(trimmed);
+       return;
+--- a/entry/src/main/ets/components/PcListTitleBar.ets
++++ b/entry/src/main/ets/components/PcListTitleBar.ets
+@@ -131,6 +131,7 @@
+         .onClick(() => {
+           this.config.onScanImport();
+         })
++        .accessibilityText('扫一扫，登录其他设备或导入配置')
+       }
+ 
+       // 设置按钮

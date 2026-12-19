@@ -1,0 +1,68 @@
+diff --git a/src/video.cpp b/src/video.cpp
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -2450,10 +2450,14 @@
+       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
+         return;
+       }
+     }
+ 
++    // The asynchronous capture pool won't reuse an image we still reference.
++    // Keep only the newest update so a desktop that becomes static can still
++    // show its last change when the next encode slot is available.
++    std::shared_ptr<platf::img_t> pending_image;
+     while (true) {
+       bool requested_idr_frame = false;
+       bool recovering_references = false;
+ 
+       while (invalidate_ref_frames_events->peek()) {
+@@ -2470,23 +2474,29 @@
+ 
+       if (requested_idr_frame) {
+         session->request_idr_frame();
+       }
+ 
+-      std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+-
+       // Encode at a minimum FPS to avoid image quality issues with static content
+       if (!requested_idr_frame || images->peek()) {
+         if (auto img = images->pop(max_frametime)) {
+-          frame_timestamp = img->frame_timestamp;
+-          if (session->convert(*img)) {
+-            BOOST_LOG(error) << "Could not convert image"sv;
+-            return;
+-          }
++          pending_image = std::move(img);
+         } else if (!images->running()) {
+           break;
+         }
++      }
++
++      const bool encode_due = !config.auto_fps ||
++                              config.auto_fps->encode_frame(requested_idr_frame || recovering_references || frame_nr == 1);
++      std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
++      if (encode_due && pending_image) {
++        frame_timestamp = pending_image->frame_timestamp;
++        if (session->convert(*pending_image)) {
++          BOOST_LOG(error) << "Could not convert image"sv;
++          return;
++        }
++        pending_image.reset();
+       }
+ 
+       // Break out of the encoding loop if any of the following are true:
+       // a) The stream is ending
+       // b) Sunshine is quitting
+@@ -2499,11 +2509,11 @@
+       // in flight after encoder teardown.
+       if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
+         break;
+       }
+ 
+-      if (config.auto_fps && !config.auto_fps->encode_frame(requested_idr_frame || recovering_references || frame_nr == 1)) {
++      if (!encode_due) {
+         continue;
+       }
+       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+         BOOST_LOG(error) << "Could not encode video packet"sv;
+         return;

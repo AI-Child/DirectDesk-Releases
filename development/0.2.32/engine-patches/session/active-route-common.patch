@@ -1,0 +1,52 @@
+diff --git a/src/Limelight.h b/src/Limelight.h
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -438,6 +438,9 @@
+ // desktop resolution and streaming resolution with HDR enabled. This value is
+ // supported on GFE 3.22+.
+ #define ML_ERROR_FRAME_CONVERSION -104
++
++// The established control peer stopped acknowledging retransmissions.
++#define ML_ERROR_CONTROL_TIMEOUT -105
+ 
+ // This callback is invoked to log debug message
+ typedef void(*ConnListenerLogMessage)(const char* format, ...);
+diff --git a/src/ControlStream.c b/src/ControlStream.c
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -1112,11 +1112,14 @@
+     while (!PltIsThreadInterrupted(&controlReceiveThread)) {
+         ENetEvent event;
+         enet_uint32 waitTimeMs;
++        bool localControlTimeout;
+ 
+         PltLockMutex(&enetMutex);
+ 
+         // Poll for new packets and process retransmissions
+         err = serviceEnetHost(client, &event, 0);
++        // This ENet host owns one control peer for the lifetime of this stream.
++        localControlTimeout = client->establishedTimeouts != 0 && !disconnectPending;
+ 
+         // Compute the next time we need to wake up to handle
+         // the RTO timer or a ping.
+@@ -1370,7 +1373,8 @@
+                 PltLockMutex(&enetMutex);
+                 enet_peer_disconnect_now(peer, 0);
+                 PltUnlockMutex(&enetMutex);
+-                ListenerCallbacks.connectionTerminated((int)terminationErrorCode);
++                // A remote termination reason must never request a local timeout recovery.
++                ListenerCallbacks.connectionTerminated((int)terminationErrorCode == ML_ERROR_CONTROL_TIMEOUT ? -1 : (int)terminationErrorCode);
+                 free(ctlHdr);
+                 return;
+             }
+@@ -1378,8 +1382,8 @@
+             free(ctlHdr);
+         }
+         else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+-            Limelog("Control stream received unexpected disconnect event\n");
+-            ListenerCallbacks.connectionTerminated(-1);
++            Limelog("Control stream disconnected (%s)\n", localControlTimeout ? "local acknowledgement timeout" : "peer disconnect");
++            ListenerCallbacks.connectionTerminated(localControlTimeout ? ML_ERROR_CONTROL_TIMEOUT : -1);
+             return;
+         }
+     }

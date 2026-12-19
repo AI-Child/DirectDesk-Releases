@@ -1,0 +1,42 @@
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -1750,6 +1750,21 @@
+     return ret;
+ }
+ 
++void LiReadControlRttWindow(bool enable, CONTROL_RTT_WINDOW* window) {
++    memset(window, 0, sizeof(*window));
++    PltLockMutex(&enetMutex);
++    if (peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED) {
++        window->samples = peer->measuredAcks;
++        window->overFourMs = peer->measuredAcksOverFourMs;
++        window->worstUs = peer->measuredAckWorstUs;
++        peer->measuredAcks = 0;
++        peer->measuredAcksOverFourMs = 0;
++        peer->measuredAckWorstUs = 0;
++        peer->measureAcks = enable;
++    }
++    PltUnlockMutex(&enetMutex);
++}
++
+ // Starts the control stream
+ int startControlStream(void) {
+     int err;
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -571,6 +571,15 @@
+ // ENet for the control stream (very old versions), or if the ENet peer is not connected.
+ // This function may only be called between LiStartConnection() and LiStopConnection().
+ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
++
++// Read and clear the control peer's unsmoothed RTT counters. Start sampling
++// with enable=true once the intended video stream is rendering.
++typedef struct _CONTROL_RTT_WINDOW {
++    uint32_t samples;
++    uint32_t overFourMs;
++    uint32_t worstUs;
++} CONTROL_RTT_WINDOW;
++void LiReadControlRttWindow(bool enable, CONTROL_RTT_WINDOW* window);
+ 
+ // This function queues a relative mouse move event to be sent to the remote server.
+ int LiSendMouseMoveEvent(short deltaX, short deltaY);

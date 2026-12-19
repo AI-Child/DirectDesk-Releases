@@ -1,0 +1,12 @@
+--- a/app/backend/nvpairingmanager.cpp
++++ b/app/backend/nvpairingmanager.cpp
+@@ -227,8 +227,7 @@
+     QByteArray salt = generateRandomBytes(16);
+     QByteArray saltedPin = saltPin(salt, pin);
+ 
+-    QByteArray aesKey = QCryptographicHash::hash(saltedPin, hashAlgo).constData();
+-    aesKey.truncate(16);
++    const QByteArray aesKey = QCryptographicHash::hash(saltedPin, hashAlgo).left(16);
+ 
+     QString getCert = m_Http.openConnectionToString(m_Http.m_BaseUrlHttp,
+                                                     "pair",

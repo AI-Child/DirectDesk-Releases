@@ -1,0 +1,90 @@
+--- a/entry/src/main/ets/service/streaming/NvHttp.ets
++++ b/entry/src/main/ets/service/streaming/NvHttp.ets
+@@ -997,7 +997,7 @@
+         try {
+           Logger.debug('NvHttp', `NvHttp: getServerInfo 尝试 HTTPS + 客户端证书（含 frp 重试）`);
+           // 复用通用 helper：超时 + 自定义端口会按 Sunshine 规则 (httpPort - 5) 重试
+-          const desktopTunnel = likelyOnline && /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address);
++          const desktopTunnel = likelyOnline && this.isAccountTunnel();
+           response = await this.doHttpsRequestWithFrpRetry('serverinfo', desktopTunnel ?
+             { connectTimeout: 20000, transferTimeout: 25000 } : { connectTimeout: connectTimeout });
+         } catch (err) {
+@@ -1057,8 +1057,12 @@
+    * @param opts.isCancelled 取消检查回调，返回 true 时立即抛出 lastErr
+    * @param opts.onRetry (attempt, maxAttempts, err) → 业务层可上报进度/UI 文案
+    */
++  static isAccountTunnelAddress(address: string): boolean {
++    return /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(address);
++  }
++
+   isAccountTunnel(): boolean {
+-    return /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address);
++    return NvHttp.isAccountTunnelAddress(this.address);
+   }
+ 
+   async readPairedRunningApp(expectedHost: string): Promise<number> {
+@@ -1076,9 +1080,11 @@
+     return Number(game);
+   }
+ 
+-  private emptyDesktopTunnelReply(error: Error): boolean {
+-    return this.isAccountTunnel() &&
+-      error.message.toLowerCase().endsWith('server returned nothing (no headers, no data)');
++  private interruptedDesktopRead(error: Error): boolean {
++    if (!this.isAccountTunnel()) return false;
++    const detail = error.message.toLowerCase();
++    return detail.endsWith('server returned nothing (no headers, no data)') ||
++      detail.endsWith('failure when receiving data from the peer');
+   }
+ 
+   async getServerInfoRobust(opts?: GetServerInfoRobustOptions): Promise<ServerInfo> {
+@@ -1097,7 +1103,7 @@
+         return result;
+       } catch (err) {
+         lastErr = err instanceof Error ? err : new Error(String(err));
+-        const transient = NvHttp.isTransientNetworkError(lastErr) || this.emptyDesktopTunnelReply(lastErr);
++        const transient = NvHttp.isTransientNetworkError(lastErr) || this.interruptedDesktopRead(lastErr);
+         // 用户取消 → 抛出独立的取消错误，调用方可与网络错误区分
+         if (isCancelled()) {
+           throw NvHttp.makeCanceledError(lastErr);
+@@ -1128,14 +1134,14 @@
+   async getAppList(active?: () => boolean): Promise<AppEntry[]> {
+     Logger.info('NvHttp', `NvHttp.getAppList: serverCert=${this.serverCert ? '有(长度' + this.serverCert.length + ')' : '无'}, hasCertFiles=${this.hasCertificateFiles()}`);
+     // 与 Android 一致：只使用 HTTPS + 客户端证书，不 fallback 到 HTTP
+-    const tunneled = /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address);
++    const tunneled = this.isAccountTunnel();
+     const options: NvHttpPathRequestOptions | undefined = tunneled ? { connectTimeout:20000, transferTimeout:25000 } : undefined;
+     let response: string;
+     try {
+       response = await this.doHttpsRequestWithFrpRetry('applist', options);
+     } catch (err) {
+       const cause = err instanceof Error ? err : new Error(String(err));
+-      if (!active || !active() || !this.emptyDesktopTunnelReply(cause)) throw cause;
++      if (!active || !active() || !this.interruptedDesktopRead(cause)) throw cause;
+       await new Promise<void>(resolve => setTimeout(resolve, 500));
+       if (!active()) throw NvHttp.makeCanceledError(cause);
+       response = await this.doHttpsRequestWithFrpRetry('applist', options);
+--- a/entry/src/main/ets/service/ComputerManager.ets
++++ b/entry/src/main/ets/service/ComputerManager.ets
+@@ -1121,8 +1121,8 @@
+     Logger.info('ComputerManager', `ComputerManager: ${target.name} 在线 (${result.address}), game=${info.currentGame}, paired=${target.pairState}`);
+     this.saveComputers();
+ 
+-    // 如果已配对且需要 boxArt，异步加载
+-    if (target.pairState === PairState.PAIRED &&
++    // 账号设备卡片使用设备图标，轮询时无需读取应用列表和封面。
++    if (!NvHttp.isAccountTunnelAddress(result.address) && target.pairState === PairState.PAIRED &&
+         (!target.boxArtUrl || target.boxArtUrl.startsWith('http'))) {
+       this.loadFirstAppBoxArt(target, result.address);
+     }
+@@ -1145,6 +1145,10 @@
+    * IPv6 字面量绕过底层 DNS 直连，胜出后即成为 `computer.address`。
+    */
+   private lookupAndSetIpv6(computer: ComputerInfo, hostname: string | undefined, manualAddress?: string): void {
++    // 账号隧道在本机映射固定地址，由内部网络组件负责选路。
++    if (NvHttp.isAccountTunnelAddress(computer.address) &&
++        (!manualAddress || NvHttp.isAccountTunnelAddress(manualAddress))) return;
++
+     // 不解析已经是 IPv6 字面量的 manualAddress；纯 IPv4 字面量也跳过
+     const lookupSources: string[] = [];
+     if (manualAddress && !isIPv6Address(manualAddress) && !isIPv4Address(manualAddress)) {

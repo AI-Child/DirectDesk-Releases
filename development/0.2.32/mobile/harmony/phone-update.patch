@@ -1,0 +1,39 @@
+--- a/entry/src/main/ets/components/PcListTitleBar.ets
++++ b/entry/src/main/ets/components/PcListTitleBar.ets
+@@ -11,6 +11,7 @@
+ /**
+  * PC 列表页面标题栏组件
+  */
++import { PhoneUpdateButton } from './PhoneUpdateButton';
+ import { AppColors, AppSizes, AppSpacing } from '../common/Theme';
+ 
+ /**
+@@ -93,9 +94,7 @@
+                   .fontSize(AppSizes.FontCaption)
+                   .fontColor(AppColors.TextSecondary)
+               }
+-              Text($r('app.string.directdesk_version'))
+-                .fontSize(AppSizes.FontCaption)
+-                .fontColor(AppColors.TextSecondary)
++              PhoneUpdateButton({ compact: true })
+             }
+             .margin({ top: 4 })
+           }
+--- a/entry/src/main/ets/pages/SettingsPageV2.ets
++++ b/entry/src/main/ets/pages/SettingsPageV2.ets
+@@ -8,6 +8,7 @@
+  * (at your option) any later version.
+  */
+ 
++import { PhoneUpdateButton } from '../components/PhoneUpdateButton';
+ import { display } from '@kit.ArkUI';
+ import { AppNav } from '../common/AppNav';
+ import { LengthMetrics, ColorMetrics } from '@kit.ArkUI';
+@@ -1109,6 +1110,7 @@
+               offset: this.isWideScreen ? 0 : { sm: 0, md: 1, lg: 2 }
+             }) {
+               Column() {
++          PhoneUpdateButton()
+           // 视频设置
+           this.SettingsGroup({
+             id: 'video',

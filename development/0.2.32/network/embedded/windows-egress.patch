@@ -1,0 +1,2232 @@
+--- a/client/embed/embed.go
++++ b/client/embed/embed.go
+@@ -297,11 +297,15 @@
+ 	ctx = context.WithValue(ctx, system.DeviceNameCtxKey, c.deviceName)
+ 
+-	authClient, err := auth.NewAuth(ctx, c.config.PrivateKey, c.config.ManagementURL, c.config)
++	loginCtx, finishLogin := context.WithCancel(ctx)
++	defer finishLogin()
++	unwatchStartup := context.AfterFunc(startCtx, finishLogin)
++	defer unwatchStartup()
++	authClient, err := auth.NewAuth(loginCtx, c.config.PrivateKey, c.config.ManagementURL, c.config)
+ 	if err != nil {
+ 		return fmt.Errorf("create auth client: %w", err)
+ 	}
+ 	defer authClient.Close()
+ 
+-	if err, _ := authClient.Login(ctx, c.setupKey, c.jwtToken); err != nil {
++	if err, _ := authClient.Login(loginCtx, c.setupKey, c.jwtToken); err != nil {
+ 		return fmt.Errorf("login: %w", err)
+ 	}
+--- /dev/null
++++ b/client/internal/directdesk_stun_test.go
+@@ -0,0 +1,29 @@
++package internal
++
++import (
++	"testing"
++
++	"github.com/pion/stun/v3"
++)
++
++func TestDirectDeskOfficialSTUN(t *testing.T) {
++	parse := func(text string) *stun.URI {
++		t.Helper()
++		uri, err := stun.ParseURI(text)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return uri
++	}
++	local := parse("stun:stun.example.test:3478")
++	base := parse("stun:stun.netbird.io:3478")
++	secure := parse("stuns:stun.netbird.io:5349")
++	existing := parse("stun:stun.netbird.io:443")
++	if got := addNetBirdCloudSTUNPorts([]*stun.URI{local, secure}); len(got) != 2 {
++		t.Fatal("changed private configuration")
++	}
++	got := addNetBirdCloudSTUNPorts([]*stun.URI{local, base, existing})
++	if len(got) != 4 || got[0] != local || got[1] != base || got[2] != existing || got[3].Port != 5555 || got[3].Host != base.Host || base.Port != 3478 {
++		t.Fatal("duplicate or altered managed STUN endpoint")
++	}
++}
+--- a/client/internal/engine.go
++++ b/client/internal/engine.go
+@@ -1600,9 +1600,36 @@
+ 		}
+ 		newSTUNs = append(newSTUNs, url)
+ 	}
++	if runtime.GOOS == "windows" && nbnetstack.IsEnabled() && os.Getenv("DIRECTDESK_SESSION_EGRESS4") != "" {
++		newSTUNs = addNetBirdCloudSTUNPorts(newSTUNs)
++	}
+ 	e.STUNs = newSTUNs
+ 
+ 	return nil
++}
++
++// Use only extra ports of a public NetBird STUN hostname already advertised
++// by management. Keep the original list and all managed TURN credentials.
++func addNetBirdCloudSTUNPorts(uris []*stun.URI) []*stun.URI {
++	var cloud *stun.URI
++	seen := make(map[int]bool)
++	for _, uri := range uris {
++		if uri.Scheme == stun.SchemeTypeSTUN && uri.Proto == stun.ProtoTypeUDP &&
++			strings.EqualFold(strings.TrimSuffix(uri.Host, "."), "stun.netbird.io") {
++			cloud = uri
++			seen[uri.Port] = true
++		}
++	}
++	if cloud != nil {
++		for _, port := range []int{443, 5555} {
++			if !seen[port] {
++				alternate := *cloud
++				alternate.Port = port
++				uris = append(uris, &alternate)
++			}
++		}
++	}
++	return uris
+ }
+ 
+ func (e *Engine) updateTURNs(turns []*mgmProto.ProtectedHostConfig) error {
+--- /dev/null
++++ b/client/internal/stdnet/directdesk_filter_windows_test.go
+@@ -0,0 +1,19 @@
++package stdnet
++
++import (
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	"testing"
++)
++
++func TestDirectDeskSelectedInterfaceKeepsPolicy(t *testing.T) {
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	t.Setenv("DIRECTDESK_SESSION_EGRESS4", "Ethernet")
++	detector := NewWGDetector("wg-test")
++	filter := InterfaceFilter(nil, detector)
++	if !filter("Ethernet") || filter("anycast-test") {
++		t.Fatal("ICE must advertise only the selected adapter during an explicit test")
++	}
++	if InterfaceFilter([]string{"Ether"}, detector)("Ethernet") {
++		t.Fatal("selecting an interface must not override the management blacklist")
++	}
++}
+--- a/client/internal/stdnet/filter.go
++++ b/client/internal/stdnet/filter.go
+@@ -1,14 +1,30 @@
+ package stdnet
+ 
+ import (
++	"os"
+ 	"runtime"
+ 	"strings"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ )
+ 
+ // InterfaceFilter is a function passed to ICE Agent to filter out not allowed interfaces
+ // to avoid building tunnel over them. A nil detector probes the interface on every call,
+ // which is what the callers that build one filter for their whole lifetime want.
+ func InterfaceFilter(disallowList []string, detector *WGDetector) func(string) bool {
++	selected := ""
++	if runtime.GOOS == "windows" && netstack.IsEnabled() {
++		selected = os.Getenv("DIRECTDESK_SESSION_EGRESS4")
++	}
++	policy := DesktopInterfacePolicy(disallowList, detector)
++	return func(iFace string) bool {
++		return (selected == "" || strings.EqualFold(selected, iFace)) && policy(iFace)
++	}
++}
++
++// A separate probe socket can consider another adapter, subject to the same
++// management exclusions and WireGuard detection as normal ICE candidates.
++func DesktopInterfacePolicy(disallowList []string, detector *WGDetector) func(string) bool {
+ 	return func(iFace string) bool {
+ 		if strings.HasPrefix(iFace, "lo") {
+ 			// hardcoded loopback check to support already installed clients
+--- a/client/net/dial.go
++++ b/client/net/dial.go
+@@ -12,7 +12,7 @@
+ )
+ 
+ func DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
+-	if CustomRoutingDisabled() {
++	if useDefaultTransportSocket() {
+ 		return net.DialUDP(network, laddr, raddr)
+ 	}
+ 
+@@ -47,7 +47,7 @@
+ }
+ 
+ func DialTCP(network string, laddr, raddr *net.TCPAddr) (transport.TCPConn, error) {
+-	if CustomRoutingDisabled() {
++	if useDefaultTransportSocket() {
+ 		return net.DialTCP(network, laddr, raddr)
+ 	}
+ 
+--- /dev/null
++++ b/client/net/directdesk_egress_windows_test.go
+@@ -0,0 +1,75 @@
++package net
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	"golang.org/x/sys/windows"
++)
++
++func TestDirectDeskEgressSocket(t *testing.T) {
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	interfaces, err := net.Interfaces()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, iface := range interfaces {
++		addrs, err := iface.Addrs()
++		if err != nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++			continue
++		}
++		hasIPv4 := false
++		for _, addr := range addrs {
++			if ip, _, _ := net.ParseCIDR(addr.String()); ip.To4() != nil {
++				hasIPv4 = true
++			}
++		}
++		if !hasIPv4 {
++			continue
++		}
++		t.Setenv("DIRECTDESK_SESSION_EGRESS4", iface.Name)
++		// Exercise the same public UDP constructor used by NetBird's QUIC relay.
++		// It normally short-circuits the routing callbacks in netstack mode.
++		for _, network := range []string{"udp4", "udp"} {
++			pc, err := ListenUDP(network, &net.UDPAddr{Port: 0})
++			if err != nil {
++				t.Fatal(err)
++			}
++			udp, ok := pc.(*net.UDPConn)
++			if !ok {
++				pc.Close()
++				t.Fatal("unexpected userspace UDP connection")
++			}
++			raw, err := udp.SyscallConn()
++			if err != nil {
++				pc.Close()
++				t.Fatal(err)
++			}
++			var actual int
++			var sockErr error
++			err = raw.Control(func(fd uintptr) {
++				actual, sockErr = windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, IpUnicastIf)
++			})
++			pc.Close()
++			if err != nil || sockErr != nil || actual != iface.Index {
++				t.Fatalf("wrong %s interface: got %d, wanted %d (%v, %v)", network, actual, iface.Index, err, sockErr)
++			}
++		}
++		lc := NewListener()
++		// A missing explicit adapter must still allow the local viewer/host bridge.
++		t.Setenv("DIRECTDESK_SESSION_EGRESS4", "DirectDesk-missing-test-interface")
++		local, err := lc.ListenConfig.ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		local.Close()
++		if other, err := lc.ListenConfig.ListenPacket(context.Background(), "udp4", ":0"); err == nil {
++			other.Close()
++			t.Fatal("unavailable explicit interface accepted")
++		}
++		return
++	}
++	t.Skip("No active non-loopback IPv4 interface")
++}
+--- a/client/net/env.go
++++ b/client/net/env.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"os"
++	"runtime"
+ 	"strconv"
+ 
+ 	log "github.com/sirupsen/logrus"
+@@ -33,3 +34,9 @@
+ 
+ 	return customRoutingDisabled
+ }
++
++// The embedded client keeps all operating-system route handling disabled. Its explicit
++// per-process adapter still needs the socket callbacks used by QUIC and ICE.
++func useDefaultTransportSocket() bool {
++	return CustomRoutingDisabled() && !(runtime.GOOS == "windows" && netstack.IsEnabled() && os.Getenv("DIRECTDESK_SESSION_EGRESS4") != "")
++}
+--- a/client/net/listen.go
++++ b/client/net/listen.go
+@@ -15,11 +15,15 @@
+ // ListenUDP listens on the network address and returns a transport.UDPConn
+ // which includes support for write and close hooks.
+ func ListenUDP(network string, laddr *net.UDPAddr) (transport.UDPConn, error) {
+-	if CustomRoutingDisabled() {
++	if useDefaultTransportSocket() {
+ 		return net.ListenUDP(network, laddr)
+ 	}
+ 
+-	conn, err := NewListener().ListenPacket(context.Background(), network, laddr.String())
++	addr := ":0"
++	if laddr != nil {
++		addr = laddr.String()
++	}
++	conn, err := NewListener().ListenPacket(context.Background(), network, addr)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("listen UDP: %w", err)
+ 	}
+--- a/client/net/net_windows.go
++++ b/client/net/net_windows.go
+@@ -6,12 +6,14 @@
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
++	"os"
+ 	"strconv"
+ 	"strings"
+ 	"syscall"
+ 	"time"
+ 	"unsafe"
+ 
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	log "github.com/sirupsen/logrus"
+ 	"golang.org/x/sys/windows"
+ )
+@@ -206,6 +208,27 @@
+ 	return fmt.Errorf("unexpected network type: %s", network)
+ }
+ 
++// DialDesktopAdapter pins only this connected probe socket to the supplied
++// IPv4 adapter. The ordinary transport and the process default are unchanged.
++func DialDesktopAdapter(ctx context.Context, index int, source netip.Addr, remote netip.AddrPort) (net.Conn, error) {
++	iface, err := net.InterfaceByIndex(index)
++	if err != nil {
++		return nil, err
++	}
++	if iface.Flags&net.FlagUp == 0 || !source.Is4() || !remote.Addr().Is4() || source.IsLoopback() != remote.Addr().IsLoopback() {
++		return nil, errors.New("unavailable desktop adapter")
++	}
++	d := net.Dialer{LocalAddr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(source, 0))}
++	d.Control = func(_, _ string, c syscall.RawConn) error {
++		var optionErr error
++		if err := c.Control(func(fd uintptr) { optionErr = setIPv4UnicastIF(fd, iface) }); err != nil {
++			return err
++		}
++		return optionErr
++	}
++	return d.DialContext(ctx, "udp4", remote.String())
++}
++
+ func setUnicastIfIPv4(fd uintptr, network string, selection *interfaceSelection, address string) error {
+ 	if selection.iface4 == nil {
+ 		return nil
+@@ -251,6 +274,28 @@
+ 
+ // applyUnicastIFToSocket applies IpUnicastIf to a socket based on the destination address
+ func applyUnicastIFToSocket(network string, address string, c syscall.RawConn) error {
++	// This opt-in is scoped to the DirectDesk helper process. The user's VPN,
++	// system routes and the host's other sockets retain their normal routing.
++	if name := os.Getenv("DIRECTDESK_SESSION_EGRESS4"); name != "" && netstack.IsEnabled() {
++		dest, err := parseDestinationAddress(network, address)
++		if err != nil {
++			return err
++		}
++		dest = dest.Unmap()
++		if dest.IsUnspecified() || (dest.Is4() && dest.IsGlobalUnicast() && !dest.IsPrivate() && !dest.IsLoopback() && !dest.IsLinkLocalUnicast()) {
++			iface, err := net.InterfaceByName(name)
++			if err != nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++				return fmt.Errorf("selected IPv4 interface is unavailable: %s", name)
++			}
++			var sockErr error
++			if err := c.Control(func(fd uintptr) {
++				sockErr = setUnicastIf(fd, network, &interfaceSelection{iface4: iface}, address)
++			}); err != nil {
++				return err
++			}
++			return sockErr
++		}
++	}
+ 	if !AdvancedRouting() {
+ 		return nil
+ 	}
+--- /dev/null
++++ b/client/embed/directdesk_path.go
+@@ -0,0 +1,55 @@
++package embed
++
++import (
++	"context"
++	"net/netip"
++
++	"github.com/netbirdio/netbird/client/internal/peer"
++)
++
++func (c *Client) PrepareDesktopStandbyProbe(ip netip.Addr, expectedKey string, direct bool, tx, rx [16]byte, authorized func() bool) (func(context.Context, bool) bool, func()) {
++	key, _, ok := c.IdentityForIP(ip)
++	if !ok || expectedKey == "" || key != expectedKey {
++		return nil, nil
++	}
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil, nil
++	}
++	return engine.PrepareDesktopStandbyProbe(key, direct, tx, rx, authorized)
++}
++
++func (c *Client) DesktopAdapterPath(ip netip.Addr, expectedKey, adapter string) *peer.DesktopAdapterPath {
++	key, _, known := c.IdentityForIP(ip)
++	if !known || key == "" || key != expectedKey {
++		return nil
++	}
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil
++	}
++	return engine.DesktopAdapterPath(key, adapter)
++}
++
++func (c *Client) DesktopPathMatches(ip netip.Addr, expectedKey string, direct bool) bool {
++	key, _, ok := c.IdentityForIP(ip)
++	if !ok || expectedKey == "" || key != expectedKey {
++		return false
++	}
++	engine, err := c.getEngine()
++	return err == nil && engine.DesktopPathMatches(key, direct)
++}
++
++// BeginDesktopPathTrial can only reconsider an existing connection to this exact peer.
++// The returned function finishes the trial, or restores its original transport.
++func (c *Client) BeginDesktopPathTrial(ip netip.Addr, expectedKey string, fromDirect, acceptSelected bool) (func(bool) bool, bool) {
++	key, _, ok := c.IdentityForIP(ip)
++	if !ok || expectedKey == "" || key != expectedKey {
++		return nil, false
++	}
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil, false
++	}
++	return engine.BeginDesktopPathTrial(expectedKey, fromDirect, acceptSelected)
++}
+--- /dev/null
++++ b/client/embed/directdesk_device_auth.go
+@@ -0,0 +1,22 @@
++package embed
++
++import (
++	"context"
++	"time"
++)
++
++func (c *Client) DeviceAuthDeadline() time.Time {
++	if c.recorder == nil {
++		return time.Time{}
++	}
++	return c.recorder.GetSessionExpiresAt()
++}
++
++func (c *Client) ExtendDeviceAuth(ctx context.Context, jwt string) error {
++	engine, err := c.getEngine()
++	if err != nil {
++		return err
++	}
++	_, err = engine.ExtendAuthSession(ctx, jwt)
++	return err
++}
+--- /dev/null
++++ b/client/internal/directdesk_path.go
+@@ -0,0 +1,35 @@
++package internal
++
++import (
++	"context"
++	"github.com/netbirdio/netbird/client/internal/peer"
++)
++
++func (e *Engine) PrepareDesktopStandbyProbe(key string, direct bool, tx, rx [16]byte, authorized func() bool) (func(context.Context, bool) bool, func()) {
++	conn, ok := e.peerStore.PeerConn(key)
++	if !ok {
++		return nil, nil
++	}
++	return conn.PrepareDesktopStandbyProbe(direct, tx, rx, authorized)
++}
++
++func (e *Engine) DesktopAdapterPath(key, adapter string) *peer.DesktopAdapterPath {
++	conn, ok := e.peerStore.PeerConn(key)
++	if !ok {
++		return nil
++	}
++	return conn.DesktopAdapterPath(adapter)
++}
++
++func (e *Engine) DesktopPathMatches(peerKey string, direct bool) bool {
++	conn, ok := e.peerStore.PeerConn(peerKey)
++	return ok && conn.DesktopPathMatches(direct)
++}
++
++func (e *Engine) BeginDesktopPathTrial(peerKey string, fromDirect, acceptSelected bool) (func(bool) bool, bool) {
++	conn, ok := e.peerStore.PeerConn(peerKey)
++	if !ok {
++		return nil, false
++	}
++	return conn.BeginDesktopPathTrial(fromDirect, acceptSelected)
++}
+--- a/client/internal/peer/conn.go
++++ b/client/internal/peer/conn.go
+@@ -159,8 +159,11 @@
+ 	// iceActiveGen counts the times ICE became the active path, so an underlay
+ 	// mark can tell the lost P2P path from one negotiated after the change.
+ 	// Both fields are guarded by mu.
+-	iceActiveGen uint64
+-	underlayMark underlayMark
++	desktopDirect          *desktopDirectPath
++	desktopTrialGeneration uint64
++	desktopTrialActive     bool
++	iceActiveGen           uint64
++	underlayMark           underlayMark
+ }
+ 
+ // underlayMark records a P2P path lost to a network change, to be moved to
+@@ -324,6 +327,7 @@
+ 	}
+ 
+ 	conn.Log.Infof("close peer connection")
++	conn.desktopDirect = nil
+ 	conn.ctxCancel()
+ 
+ 	conn.dropWgWatcher()
+@@ -498,6 +502,10 @@
+ 
+ 	conn.injectPendingFirstPacket(wgProxy, iceConnInfo.RemoteConn)
+ 
++	conn.desktopDirect = nil
++	if priority == conntype.ICEP2P && !iceConnInfo.RelayedOnLocal && !iceConnInfo.Relayed {
++		conn.desktopDirect = &desktopDirectPath{ep, iceConnInfo}
++	}
+ 	conn.currentConnPriority = priority
+ 	conn.iceActiveGen++
+ 	conn.statusICE.SetConnected()
+@@ -514,6 +522,8 @@
+ 	}
+ 
+ 	conn.Log.Tracef("ICE connection state changed to disconnected")
++	keptRelay := conn.desktopDirect != nil && conn.currentConnPriority == conntype.Relay && conn.relayedConnRef != nil && conn.relayedConnRef.Context().Err() == nil
++	conn.desktopDirect = nil
+ 
+ 	if conn.wgProxyICE != nil {
+ 		if err := conn.wgProxyICE.CloseConn(); err != nil {
+@@ -521,8 +531,10 @@
+ 		}
+ 	}
+ 
+-	// switch back to relay connection
+-	if conn.isReadyToUpgrade() {
++	// A failed standby ICE path must not tear down the active relay.
++	if keptRelay {
++		conn.Log.Debug("standby ICE disconnected; keeping the active relay")
++	} else if conn.isReadyToUpgrade() {
+ 		conn.Log.Infof("ICE disconnected, set Relay to active connection")
+ 		conn.dumpState.SwitchToRelay()
+ 		if sessionChanged {
+@@ -600,6 +612,11 @@
+ 	if conn.isICEActive() {
+ 		conn.Log.Debugf("do not switch to relay because current priority is: %s", conn.currentConnPriority.String())
+ 		conn.setRelayedProxy(wgProxy, rci.relayedConn)
++		conn.rosenpassRemoteKey = rci.rosenpassPubKey
++		if ice := conn.desktopDirect; ice != nil {
++			wgProxy.Work()
++			wgProxy.RedirectAs(ice.endpoint)
++		}
+ 		conn.statusRelay.SetConnected()
+ 		conn.updateRelayStatus(rci.relayedConn.RemoteAddr().String(), rci.rosenpassPubKey, time.Now())
+ 		conn.moveMarkedToRelayLocked(time.Now())
+@@ -662,6 +679,9 @@
+ 
+ 	conn.Log.Debugf("relay connection is disconnected")
+ 
++	if conn.currentConnPriority == conntype.Relay && conn.desktopDirect != nil {
++		conn.useDesktopPathLocked(true)
++	}
+ 	if conn.currentConnPriority == conntype.Relay {
+ 		conn.Log.Debugf("clean up WireGuard config")
+ 		conn.currentConnPriority = conntype.None
+--- /dev/null
++++ b/client/internal/peer/directdesk_path.go
+@@ -0,0 +1,230 @@
++package peer
++
++import (
++	"bytes"
++	"context"
++	"net"
++	"net/netip"
++	"time"
++
++	"github.com/netbirdio/netbird/client/iface/device"
++	"github.com/netbirdio/netbird/client/internal/peer/conntype"
++	"github.com/netbirdio/netbird/client/internal/peer/worker"
++)
++
++type desktopDirectPath struct {
++	endpoint *net.UDPAddr
++	info     ICEConnInfo
++}
++
++// Both endpoints must still belong to the streaming peer. A probe uses the
++// idle connection, leaving the active WireGuard endpoint in place.
++func (conn *Conn) PrepareDesktopStandbyProbe(direct bool, tx, rx [16]byte, authorized func() bool) (func(context.Context, bool) bool, func()) {
++	conn.mu.Lock()
++	defer conn.mu.Unlock()
++	ice, relay, lifetime := conn.desktopDirect, conn.relayedConnRef, conn.ctx
++	activePriority, activeEndpoint := conntype.ICEP2P, directEndpoint
++	if direct {
++		activePriority, activeEndpoint = conntype.Relay, relayEndpoint
++	}
++	ready := func() bool {
++		return conn.opened && lifetime != nil && lifetime.Err() == nil && conn.ctx == lifetime &&
++			ice != nil && conn.desktopDirect == ice && ice.endpoint != nil &&
++			relay != nil && conn.relayedConnRef == relay && relay.Context().Err() == nil &&
++			!conn.desktopTrialActive && conn.currentConnPriority == activePriority &&
++			conn.statusICE.Get() == worker.StatusConnected && conn.statusRelay.Get() == worker.StatusConnected &&
++			bytes.Equal(ice.info.RosenpassPubKey, conn.rosenpassRemoteKey) && conn.desktopEndpointLocked() == activeEndpoint
++	}
++	if authorized == nil || !ready() {
++		return nil, nil
++	}
++	provider, ok := conn.config.WgConfig.WgInterface.(interface{ GetBind() device.EndpointManager })
++	if !ok {
++		return nil, nil
++	}
++	b, ok := provider.GetBind().(interface {
++		PrepareDesktopProbe(netip.AddrPort, [16]byte, [16]byte, func() bool) (func(context.Context, bool) bool, func())
++		PrepareDesktopRelayProbe(net.Conn, [16]byte, [16]byte, func() bool) (func(context.Context, bool) bool, func())
++	})
++	if !ok {
++		return nil, nil
++	}
++	stillAuthorized := func() bool {
++		if !authorized() {
++			return false
++		}
++		conn.mu.Lock()
++		defer conn.mu.Unlock()
++		return ready()
++	}
++	if direct {
++		return b.PrepareDesktopProbe(ice.endpoint.AddrPort(), tx, rx, stillAuthorized)
++	}
++	return b.PrepareDesktopRelayProbe(relay, tx, rx, stillAuthorized)
++}
++
++type desktopEndpoint uint8
++
++const (
++	unknownEndpoint desktopEndpoint = iota
++	directEndpoint
++	relayEndpoint
++)
++
++func (conn *Conn) desktopEndpointLocked() desktopEndpoint {
++	reader, ok := conn.config.WgConfig.WgInterface.(interface{ DesktopPeerEndpoint(string) string })
++	if !ok || conn.desktopDirect == nil || conn.wgProxyRelay == nil {
++		return unknownEndpoint
++	}
++	dst := reader.DesktopPeerEndpoint(conn.config.WgConfig.RemoteKey)
++	switch dst {
++	case conn.desktopDirect.endpoint.String():
++		return directEndpoint
++	case conn.wgProxyRelay.EndpointAddr().String():
++		return relayEndpoint
++	}
++	return unknownEndpoint
++}
++
++// With two negotiated paths, the status label can disagree with WireGuard's
++// actual destination when an authenticated packet arrives from the old path.
++func (conn *Conn) DesktopPathMatches(direct bool) bool {
++	conn.mu.Lock()
++	defer conn.mu.Unlock()
++	if !conn.opened || conn.ctx == nil || conn.ctx.Err() != nil {
++		return false
++	}
++	if conn.desktopDirect == nil || conn.wgProxyRelay == nil || conn.relayedConnRef == nil ||
++		conn.relayedConnRef.Context().Err() != nil || conn.statusRelay.Get() != worker.StatusConnected {
++		return true
++	}
++	ep := conn.desktopEndpointLocked()
++	return (direct && ep == directEndpoint) || (!direct && ep == relayEndpoint)
++}
++
++// Arm the userspace peer before publishing a new endpoint. Authenticated
++// packets already travelling on the previous leg still carry their payload.
++func (conn *Conn) guardDesktopHandoffLocked(previous, selected *net.UDPAddr) func() {
++	iface, ok := conn.config.WgConfig.WgInterface.(interface {
++		BeginDesktopHandoff(string, string, string) func()
++	})
++	if !ok || previous == nil || selected == nil {
++		return nil
++	}
++	return iface.BeginDesktopHandoff(conn.config.WgConfig.RemoteKey, previous.String(), selected.String())
++}
++
++// Only the already negotiated peer endpoints may be tried. Switching retains the
++// same WireGuard device, keys, OS sockets and existing application connections.
++func (conn *Conn) BeginDesktopPathTrial(fromDirect, acceptSelected bool) (func(bool) bool, bool) {
++	conn.mu.Lock()
++	defer conn.mu.Unlock()
++	ice, relay, lifetime := conn.desktopDirect, conn.relayedConnRef, conn.ctx
++	if conn.desktopTrialActive || lifetime == nil || lifetime.Err() != nil || !conn.opened || ice == nil || relay == nil ||
++		relay.Context().Err() != nil || conn.wgProxyRelay == nil ||
++		conn.statusICE.Get() != worker.StatusConnected || conn.statusRelay.Get() != worker.StatusConnected ||
++		!bytes.Equal(ice.info.RosenpassPubKey, conn.rosenpassRemoteKey) {
++		return nil, false
++	}
++	// A host can already have the requested path after a dropped final ACK or
++	// independent ICE recovery. An idempotent offer lets the two ends converge.
++	old, target := conntype.Relay, conntype.ICEP2P
++	if fromDirect {
++		old, target = target, old
++	}
++	alreadySelected := conn.currentConnPriority == target
++	if alreadySelected {
++		if !acceptSelected {
++			return nil, false
++		}
++		actual := conn.desktopEndpointLocked()
++		if (fromDirect && actual != relayEndpoint) || (!fromDirect && actual != directEndpoint) {
++			if !conn.useDesktopPathLocked(!fromDirect) {
++				return nil, false
++			}
++		}
++	} else if conn.currentConnPriority != old || !conn.useDesktopPathLocked(!fromDirect) {
++		return nil, false
++	}
++	conn.desktopTrialGeneration++
++	generation := conn.desktopTrialGeneration
++	conn.desktopTrialActive = true
++	same := func() bool {
++		return conn.desktopTrialGeneration == generation && conn.ctx == lifetime && lifetime.Err() == nil &&
++			conn.desktopDirect == ice && conn.relayedConnRef == relay && relay.Context().Err() == nil &&
++			conn.statusICE.Get() == worker.StatusConnected && conn.statusRelay.Get() == worker.StatusConnected &&
++			((fromDirect && conn.currentConnPriority == conntype.Relay) || (!fromDirect && conn.currentConnPriority == conntype.ICEP2P))
++	}
++	return func(keep bool) bool {
++		conn.mu.Lock()
++		defer conn.mu.Unlock()
++		if conn.desktopTrialGeneration != generation {
++			return false
++		}
++		conn.desktopTrialActive = false
++		current := same()
++		conn.desktopTrialGeneration++
++		if !current {
++			return false
++		}
++		if keep {
++			ep := conn.desktopEndpointLocked()
++			if (fromDirect && ep != relayEndpoint) || (!fromDirect && ep != directEndpoint) {
++				if !alreadySelected {
++					conn.useDesktopPathLocked(fromDirect)
++				}
++				return false
++			}
++		}
++		if !keep && !alreadySelected {
++			return conn.useDesktopPathLocked(fromDirect)
++		}
++		return true
++	}, true
++}
++
++func (conn *Conn) useDesktopPathLocked(direct bool) bool {
++	ice, relay := conn.desktopDirect, conn.relayedConnRef
++	if ice == nil || conn.statusICE.Get() != worker.StatusConnected {
++		return false
++	}
++	if direct {
++		var undo func()
++		standby := relay != nil && relay.Context().Err() == nil && conn.wgProxyRelay != nil
++		if standby {
++			undo = conn.guardDesktopHandoffLocked(conn.wgProxyRelay.EndpointAddr(), ice.endpoint)
++			if undo == nil {
++				return false
++			}
++		}
++		if err := conn.endpointUpdater.SwitchWGEndpoint(ice.endpoint, conn.presharedKey(ice.info.RosenpassPubKey)); err != nil {
++			if undo != nil {
++				undo()
++			}
++			return false
++		}
++		if standby {
++			conn.wgProxyRelay.RedirectAs(ice.endpoint)
++		}
++		conn.currentConnPriority = conntype.ICEP2P
++		conn.iceActiveGen++
++		conn.updateIceState(ice.info, time.Now())
++		return true
++	}
++	if relay == nil || relay.Context().Err() != nil || conn.wgProxyRelay == nil || conn.statusRelay.Get() != worker.StatusConnected {
++		return false
++	}
++	undo := conn.guardDesktopHandoffLocked(ice.endpoint, conn.wgProxyRelay.EndpointAddr())
++	if undo == nil {
++		return false
++	}
++	conn.wgProxyRelay.Work()
++	if err := conn.endpointUpdater.SwitchWGEndpoint(conn.wgProxyRelay.EndpointAddr(), conn.presharedKey(conn.rosenpassRemoteKey)); err != nil {
++		undo()
++		conn.wgProxyRelay.RedirectAs(ice.endpoint)
++		return false
++	}
++	conn.currentConnPriority = conntype.Relay
++	conn.updateRelayStatus(relay.RemoteAddr().String(), conn.rosenpassRemoteKey, time.Now())
++	return true
++}
+--- /dev/null
++++ b/client/iface/directdesk_endpoint.go
+@@ -0,0 +1,36 @@
++package iface
++
++import (
++	"github.com/netbirdio/netbird/client/iface/wgbackend"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++)
++
++func (w *WGIface) desktopPeer(publicKey string) *wgbackend.Peer {
++	key, err := wgtypes.ParseKey(publicKey)
++	if err != nil {
++		return nil
++	}
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if w.tun == nil || w.tun.Device() == nil {
++		return nil
++	}
++	return w.tun.Device().LookupPeer(wgbackend.NoisePublicKey(key))
++}
++
++// DesktopPeerEndpoint reads the userspace device's actual transmit destination.
++func (w *WGIface) DesktopPeerEndpoint(key string) string {
++	if peer := w.desktopPeer(key); peer != nil {
++		if ep := peer.Endpoint(); ep != nil {
++			return ep.DstToString()
++		}
++	}
++	return ""
++}
++
++func (w *WGIface) BeginDesktopHandoff(key, previous, selected string) func() {
++	if peer := w.desktopPeer(key); peer != nil {
++		return peer.BeginDesktopHandoff(previous, selected)
++	}
++	return nil
++}
+--- a/directdesk-deps/wireguard-go/device/config.go
++++ b/directdesk-deps/wireguard-go/device/config.go
+@@ -133,6 +133,7 @@
+ 	peer.endpoint.Lock()
+ 	defer peer.endpoint.Unlock()
+ 	peer.endpoint.val = nil
++	peer.endpoint.desktopHandoff = nil
+ 	peer.endpoint.clearSrcOnTx = false
+ 	peer.endpoint.disableRoaming = false
+ 	peer.endpoint.cleared = true
+@@ -184,6 +185,9 @@
+ func (peer *Peer) setEndpoint(endpoint conn.Endpoint) bool {
+ 	peer.endpoint.Lock()
+ 	defer peer.endpoint.Unlock()
++	if h := peer.endpoint.desktopHandoff; h != nil && endpoint.DstToString() != h.selected {
++		peer.endpoint.desktopHandoff = nil
++	}
+ 	changed := peer.endpoint.cleared ||
+ 		(peer.endpoint.val != nil && peer.endpoint.val.DstToString() != endpoint.DstToString())
+ 	peer.endpoint.val = endpoint
+--- /dev/null
++++ b/directdesk-deps/wireguard-go/device/directdesk_handoff_test.go
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: MIT
++package device
++
++import (
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/netbirdio/wireguard-go/conn"
++)
++
++func TestDirectDeskEndpointHandoff(t *testing.T) {
++	ep := func(port uint16) *conn.StdNetEndpoint {
++		return &conn.StdNetEndpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
++	}
++	a, b, changed := ep(32001), ep(32002), ep(32003)
++	newPeer := func() *Peer { p := new(Peer); p.setEndpoint(a); return p }
++	peer := newPeer()
++	other := newPeer()
++	if peer.BeginDesktopHandoff(b.DstToString(), changed.DstToString()) != nil {
++		t.Fatal("claimed an unrelated endpoint")
++	}
++	first := peer.BeginDesktopHandoff(a.DstToString(), b.DstToString())
++	if first == nil {
++		t.Fatal("handoff unavailable")
++	}
++	peer.setEndpoint(b)
++	for range 10 {
++		peer.SetEndpointFromPacket(a)
++		if peer.Endpoint() != b {
++			t.Fatal("a late packet changed the selected endpoint")
++		}
++	}
++	other.SetEndpointFromPacket(b)
++	if other.Endpoint() != b {
++		t.Fatal("roaming interrupted for another peer")
++	}
++	reverse := peer.BeginDesktopHandoff(b.DstToString(), a.DstToString())
++	if reverse == nil {
++		t.Fatal("could not roll back")
++	}
++	peer.setEndpoint(a)
++	first()
++	peer.SetEndpointFromPacket(b)
++	if peer.Endpoint() != a {
++		t.Fatal("an old cancellation overrode rollback")
++	}
++	peer.SetEndpointFromPacket(changed)
++	if peer.Endpoint() != changed {
++		t.Fatal("could not roam to a newly discovered endpoint")
++	}
++	if peer.BeginDesktopHandoff(changed.DstToString(), b.DstToString()) == nil {
++		t.Fatal("could not switch again")
++	}
++	peer.setEndpoint(b)
++	peer.endpoint.desktopHandoff.until = time.Now().Add(-time.Second)
++	peer.SetEndpointFromPacket(changed)
++	if peer.Endpoint() != changed {
++		t.Fatal("guard survived its deadline")
++	}
++	cancel := peer.BeginDesktopHandoff(changed.DstToString(), a.DstToString())
++	if cancel == nil {
++		t.Fatal("could not set up cancellation")
++	}
++	cancel()
++	peer.SetEndpointFromPacket(b)
++	if peer.Endpoint() != b {
++		t.Fatal("cancelled guard remained active")
++	}
++}
+--- a/directdesk-deps/wireguard-go/device/peer.go
++++ b/directdesk-deps/wireguard-go/device/peer.go
+@@ -31,6 +31,7 @@
+ 		clearSrcOnTx   bool // signal to val.ClearSrc() prior to next packet transmission
+ 		disableRoaming bool
+ 		cleared        bool
++		desktopHandoff *desktopHandoff
+ 	}
+ 
+ 	timers struct {
+@@ -278,12 +279,51 @@
+ 	peer.ZeroAndFlushAll()
+ }
+ 
++type desktopHandoff struct {
++	previous, selected string
++	until              time.Time
++}
++
++// BeginDesktopHandoff prevents packets already in flight on the old leg
++// from steering this one peer back while its negotiated path is switching.
++// Packet authentication, payload delivery and roaming to a new address continue normally.
++func (peer *Peer) BeginDesktopHandoff(previous, selected string) func() {
++	peer.endpoint.Lock()
++	defer peer.endpoint.Unlock()
++	if previous == "" || selected == "" || previous == selected || peer.endpoint.val == nil {
++		return nil
++	}
++	current := peer.endpoint.val.DstToString()
++	if current != previous && current != selected {
++		return nil
++	}
++	h := &desktopHandoff{previous: previous, selected: selected, until: time.Now().Add(2 * time.Second)}
++	peer.endpoint.desktopHandoff = h
++	return func() {
++		peer.endpoint.Lock()
++		defer peer.endpoint.Unlock()
++		if peer.endpoint.desktopHandoff == h {
++			peer.endpoint.desktopHandoff = nil
++		}
++	}
++}
++
+ func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {
+ 	peer.endpoint.Lock()
+ 	defer peer.endpoint.Unlock()
+ 	if peer.endpoint.disableRoaming {
+ 		return
+ 	}
++	if h := peer.endpoint.desktopHandoff; h != nil {
++		dst := endpoint.DstToString()
++		if !time.Now().Before(h.until) {
++			peer.endpoint.desktopHandoff = nil
++		} else if dst == h.previous {
++			return
++		} else if dst != h.selected {
++			peer.endpoint.desktopHandoff = nil
++		}
++	}
+ 	peer.endpoint.clearSrcOnTx = false
+ 	peer.endpoint.val = endpoint
+ }
+--- a/go.mod
++++ b/go.mod
+@@ -385,3 +385,5 @@
+ 	github.com/goreleaser/chglog/cmd/chglog
+ 	go.uber.org/mock/mockgen
+ )
++
++replace github.com/netbirdio/wireguard-go => ./directdesk-deps/wireguard-go
+--- /dev/null
++++ b/client/iface/bind/directdesk_probe.go
+@@ -0,0 +1,142 @@
++//go:build !js
++
++package bind
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"sync/atomic"
++
++	"github.com/netbirdio/netbird/client/iface/wgbackend"
++)
++
++const desktopProbeSize = 4 + 16
++
++type desktopProbeWait struct {
++	from    netip.AddrPort
++	relay   net.Conn
++	arrived chan struct{}
++}
++
++func probeAddrPort(a netip.AddrPort) netip.AddrPort {
++	return netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
++}
++
++// Register one expected datagram on an existing socket. The paired control
++// channel supplies independent random tokens for the two directions. Nothing
++// arriving at the socket can register a token or trigger an unsolicited echo.
++func (b *ICEBind) PrepareDesktopProbe(to netip.AddrPort, tx, rx [16]byte, valid func() bool) (func(context.Context, bool) bool, func()) {
++	if !to.IsValid() || to.Port() == 0 || to.Addr().IsUnspecified() || to.Addr().IsMulticast() {
++		return nil, nil
++	}
++	return b.prepareDesktopProbe(probeAddrPort(to), nil, tx, rx, valid)
++}
++
++func (b *ICEBind) PrepareDesktopRelayProbe(relay net.Conn, tx, rx [16]byte, valid func() bool) (func(context.Context, bool) bool, func()) {
++	if relay == nil {
++		return nil, nil
++	}
++	return b.prepareDesktopProbe(netip.AddrPort{}, relay, tx, rx, valid)
++}
++
++func (b *ICEBind) prepareDesktopProbe(to netip.AddrPort, relay net.Conn, tx, rx [16]byte, valid func() bool) (func(context.Context, bool) bool, func()) {
++	if tx == rx || tx == [16]byte{} || rx == [16]byte{} || valid == nil {
++		return nil, nil
++	}
++	closed := b.currentClosedChan()
++	wait := &desktopProbeWait{from: to, relay: relay, arrived: make(chan struct{})}
++	b.desktopProbeMu.Lock()
++	if len(b.desktopProbes) >= 32 || b.desktopProbes[rx] != nil {
++		b.desktopProbeMu.Unlock()
++		return nil, nil
++	}
++	if b.desktopProbes == nil {
++		b.desktopProbes = make(map[[16]byte]*desktopProbeWait)
++	}
++	b.desktopProbes[rx] = wait
++	b.desktopProbeMu.Unlock()
++
++	release := func() {
++		b.desktopProbeMu.Lock()
++		if b.desktopProbes[rx] == wait {
++			delete(b.desktopProbes, rx)
++		}
++		b.desktopProbeMu.Unlock()
++	}
++	var used atomic.Bool
++	return func(ctx context.Context, initiate bool) bool {
++		if !used.CompareAndSwap(false, true) {
++			return false
++		}
++		send := func() bool {
++			if ctx.Err() != nil || !valid() {
++				return false
++			}
++			select {
++			case <-closed:
++				return false
++			default:
++			}
++			var packet [desktopProbeSize]byte
++			copy(packet[4:], tx[:])
++			if relay != nil {
++				copy(packet[:4], "DDP2")
++				n, err := relay.Write(packet[:])
++				return n == len(packet) && err == nil
++			}
++			copy(packet[:4], "DDP1")
++			return b.Send([][]byte{packet[:]}, &wgbackend.StdNetEndpoint{AddrPort: to}) == nil
++		}
++		if initiate && !send() {
++			return false
++		}
++		select {
++		case <-ctx.Done():
++			return false
++		case <-closed:
++			return false
++		case <-wait.arrived:
++			if !initiate {
++				return send()
++			}
++			return ctx.Err() == nil && valid()
++		}
++	}, release
++}
++
++func (b *ICEBind) takeDesktopProbe(packet []byte, from net.Addr) bool {
++	if len(packet) == desktopProbeSize && string(packet[:4]) == "DDI1" {
++		if addr, ok := from.(*net.UDPAddr); ok && addr != nil {
++			b.takeDesktopAdapterToken([16]byte(packet[4:]), probeAddrPort(addr.AddrPort()))
++		}
++		return true
++	}
++	if len(packet) != desktopProbeSize || string(packet[:4]) != "DDP1" {
++		return false
++	}
++	addr, ok := from.(*net.UDPAddr)
++	if !ok || addr == nil {
++		return true
++	}
++	return b.completeDesktopProbe([16]byte(packet[4:]), probeAddrPort(addr.AddrPort()), nil)
++}
++
++// Receive from the actual paired relay connection, before its WireGuard endpoint
++// is rewritten for the active direct path. A replaced connection cannot answer.
++func (b *ICEBind) TakeDesktopRelayProbe(packet []byte, relay net.Conn) bool {
++	if len(packet) != desktopProbeSize || string(packet[:4]) != "DDP2" || relay == nil {
++		return false
++	}
++	return b.completeDesktopProbe([16]byte(packet[4:]), netip.AddrPort{}, relay)
++}
++
++func (b *ICEBind) completeDesktopProbe(token [16]byte, from netip.AddrPort, relay net.Conn) bool {
++	b.desktopProbeMu.Lock()
++	defer b.desktopProbeMu.Unlock()
++	if wait := b.desktopProbes[token]; wait != nil && wait.from == from && wait.relay == relay {
++		delete(b.desktopProbes, token)
++		close(wait.arrived)
++	}
++	return true
++}
+--- /dev/null
++++ b/client/iface/bind/directdesk_probe_test.go
+@@ -0,0 +1,99 @@
++//go:build !js
++
++package bind
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"testing"
++)
++
++func TestDirectDeskStandbyDatagram(t *testing.T) {
++	b := &ICEBind{closedChan: make(chan struct{})}
++	source := netip.MustParseAddrPort("127.0.0.1:35001")
++	tx, rx := [16]byte{1}, [16]byte{2}
++	armed, release := b.PrepareDesktopProbe(source, tx, rx, func() bool { return false })
++	if armed == nil {
++		t.Fatal("failed to arm one sample")
++	}
++	defer release()
++	if duplicate, _ := b.PrepareDesktopProbe(source, tx, rx, func() bool { return true }); duplicate != nil {
++		t.Fatal("duplicate registration")
++	}
++	wait := b.desktopProbes[rx]
++	var wire [desktopProbeSize]byte
++	copy(wire[:4], "DDP1")
++	copy(wire[4:], rx[:])
++	wrong := wire
++	wrong[5]++
++	other := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:35002"))
++	if !b.takeDesktopProbe(wire[:], other) || !b.takeDesktopProbe(wrong[:], net.UDPAddrFromAddrPort(source)) ||
++		b.desktopProbes[rx] != wait || b.takeDesktopProbe(wire[:8], other) {
++		t.Fatal("wrong token, length or socket endpoint accepted")
++	}
++	select {
++	case <-wait.arrived:
++		t.Fatal("unmatched datagram signalled arrival")
++	default:
++	}
++	mapped := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("[::ffff:127.0.0.1]:35001"))
++	if !b.takeDesktopProbe(wire[:], mapped) || b.desktopProbes[rx] != nil {
++		t.Fatal("matched datagram was not consumed")
++	}
++	select {
++	case <-wait.arrived:
++	default:
++		t.Fatal("missing arrival")
++	}
++	if !b.takeDesktopProbe(wire[:], mapped) || armed(t.Context(), false) {
++		t.Fatal("duplicate reply or revoked path sent a packet")
++	}
++	release()
++	next, closeNext := b.PrepareDesktopProbe(source, tx, rx, func() bool { return true })
++	release()
++	if b.desktopProbes[rx] == nil || next == nil {
++		t.Fatal("old cleanup removed a new registration")
++	}
++	cancelled, cancel := context.WithCancel(t.Context())
++	cancel()
++	if next(cancelled, true) || next(t.Context(), false) {
++		t.Fatal("cancelled or reused registration performed an exchange")
++	}
++	closeNext()
++}
++
++func TestDirectDeskStandbyRelayConnection(t *testing.T) {
++	b := &ICEBind{closedChan: make(chan struct{})}
++	first, remote := net.Pipe()
++	defer first.Close()
++	defer remote.Close()
++	other, otherRemote := net.Pipe()
++	defer other.Close()
++	defer otherRemote.Close()
++	tx, rx := [16]byte{4}, [16]byte{5}
++	run, release := b.PrepareDesktopRelayProbe(first, tx, rx, func() bool { return true })
++	if run == nil {
++		t.Fatal("failed to arm relay")
++	}
++	defer release()
++	var reply [desktopProbeSize]byte
++	copy(reply[:4], "DDP2")
++	copy(reply[4:], rx[:])
++	if !b.TakeDesktopRelayProbe(reply[:], other) || b.desktopProbes[rx] == nil {
++		t.Fatal("a different relay satisfied the pending request")
++	}
++	if b.takeDesktopProbe(reply[:], &net.UDPAddr{}) {
++		t.Fatal("accepted a relay sample on the direct socket")
++	}
++	got := make(chan bool, 1)
++	go func() { got <- run(t.Context(), true) }()
++	var sent [desktopProbeSize]byte
++	if _, err := io.ReadFull(remote, sent[:]); err != nil || string(sent[:4]) != "DDP2" || [16]byte(sent[4:]) != tx {
++		t.Fatal("probe was not sent on the specified relay")
++	}
++	if !b.TakeDesktopRelayProbe(reply[:], first) || !<-got || b.desktopProbes[rx] != nil || run(t.Context(), true) {
++		t.Fatal("relay probe was lost or reusable")
++	}
++}
+--- a/client/iface/bind/ice_bind.go
++++ b/client/iface/bind/ice_bind.go
+@@ -54,9 +54,12 @@
+ 	address      wgaddr.Address
+ 	mtu          uint16
+ 
+-	endpoints   map[netip.Addr]net.Conn
+-	endpointsMu sync.Mutex
+-	recvChan    chan recvMessage
++	endpoints            map[netip.Addr]net.Conn
++	endpointsMu          sync.Mutex
++	desktopProbeMu       sync.Mutex
++	desktopProbes        map[[16]byte]*desktopProbeWait
++	desktopAdapterProbes map[[16]byte]chan netip.AddrPort
++	recvChan             chan recvMessage
+ 	// Close() (i.e. BindUpdate()) closes closedChan to release receiveRelayed,
+ 	// and the following Open() installs a fresh one. closedChanMu guards both
+ 	// closedChan and closed: readers only ever hold it long enough to copy the
+@@ -258,6 +261,10 @@
+ 		for i := 0; i < numMsgs; i++ {
+ 			msg := &(*msgs)[i]
+ 
++			if msg.N == desktopProbeSize && len(msg.Buffers[0]) >= msg.N && s.takeDesktopProbe(msg.Buffers[0][:msg.N], msg.Addr) {
++				sizes[i] = 0
++				continue
++			}
+ 			if ok, err := s.filterOutStunMessages(msg.Buffers, msg.N, msg.Addr); ok {
+ 				if err != nil {
+ 					log.Debugf("failed to handle STUN packet from %s: %v", msg.Addr, err)
+--- a/client/iface/wgproxy/bind/proxy.go
++++ b/client/iface/wgproxy/bind/proxy.go
+@@ -173,6 +173,7 @@
+ }
+ 
+ func (p *ProxyBind) proxyToLocal(ctx context.Context) {
++	probes, _ := p.bind.(interface{ TakeDesktopRelayProbe([]byte, net.Conn) bool })
+ 	defer func() {
+ 		if err := p.close(); err != nil {
+ 			log.Warnf("failed to close remote conn: %s", err)
+@@ -191,6 +192,9 @@
+ 			return
+ 		}
+ 
++		if n == 20 && probes != nil && probes.TakeDesktopRelayProbe(buf[:n], p.remoteConn) {
++			continue
++		}
+ 		p.pausedCond.L.Lock()
+ 		for p.paused {
+ 			p.pausedCond.Wait()
+--- /dev/null
++++ b/client/internal/peer/directdesk_adapter.go
+@@ -0,0 +1,59 @@
++package peer
++
++import (
++	"context"
++	"net/netip"
++
++	"github.com/netbirdio/netbird/client/iface/device"
++	"github.com/netbirdio/netbird/client/internal/peer/worker"
++	"github.com/netbirdio/netbird/client/internal/stdnet"
++)
++
++// The caller never supplies a destination. Both the destination and the
++// lifetime belong to this peer's already negotiated direct ICE path.
++type DesktopAdapterPath struct {
++	Remote netip.AddrPort
++	Valid  func() bool
++	Answer func(context.Context, [16]byte, [16]byte, netip.AddrPort, func() bool, func() bool) (netip.AddrPort, bool)
++}
++
++func (conn *Conn) DesktopAdapterPath(adapter string) *DesktopAdapterPath {
++	conn.mu.Lock()
++	defer conn.mu.Unlock()
++	ice, lifetime := conn.desktopDirect, conn.ctx
++	ready := func() bool {
++		return conn.opened && lifetime != nil && lifetime.Err() == nil && conn.ctx == lifetime &&
++			ice != nil && ice == conn.desktopDirect && ice.endpoint != nil && !conn.desktopTrialActive &&
++			conn.statusICE.Get() == worker.StatusConnected
++	}
++	if !ready() {
++		return nil
++	}
++	if adapter != "" && !stdnet.DesktopInterfacePolicy(conn.config.ICEConfig.InterfaceBlackList, conn.config.ICEConfig.WGDetector)(adapter) {
++		return nil
++	}
++	provider, ok := conn.config.WgConfig.WgInterface.(interface{ GetBind() device.EndpointManager })
++	if !ok {
++		return nil
++	}
++	b, ok := provider.GetBind().(interface {
++		AnswerDesktopAdapterProbe(context.Context, [16]byte, [16]byte, netip.AddrPort, func() bool, func() bool) (netip.AddrPort, bool)
++	})
++	if !ok {
++		return nil
++	}
++	dst := ice.endpoint.AddrPort()
++	addr := dst.Addr().Unmap()
++	if !addr.Is4() || dst.Port() == 0 || (!addr.IsGlobalUnicast() && !addr.IsLoopback()) {
++		return nil
++	}
++	return &DesktopAdapterPath{
++		Remote: netip.AddrPortFrom(addr, dst.Port()),
++		Valid: func() bool {
++			conn.mu.Lock()
++			defer conn.mu.Unlock()
++			return ready()
++		},
++		Answer: b.AnswerDesktopAdapterProbe,
++	}
++}
+--- /dev/null
++++ b/client/iface/bind/directdesk_adapter_probe.go
+@@ -0,0 +1,70 @@
++//go:build !js
++
++package bind
++
++import (
++	"context"
++	"net/netip"
++
++	"github.com/netbirdio/netbird/client/iface/wgbackend"
++)
++
++// Tokens are installed through the paired desktop's encrypted stream. Only
++// a datagram carrying that one-time token can choose its own return address.
++// The response has the same size as the request and is sent at most once.
++func (b *ICEBind) AnswerDesktopAdapterProbe(ctx context.Context, rx, tx [16]byte, previous netip.AddrPort, ready, valid func() bool) (netip.AddrPort, bool) {
++	if rx == tx || rx == [16]byte{} || tx == [16]byte{} || ctx.Err() != nil || !valid() {
++		return netip.AddrPort{}, false
++	}
++	closed := b.currentClosedChan()
++	input := make(chan netip.AddrPort, 1)
++	b.desktopProbeMu.Lock()
++	if len(b.desktopAdapterProbes) >= 16 || b.desktopAdapterProbes[rx] != nil {
++		b.desktopProbeMu.Unlock()
++		return netip.AddrPort{}, false
++	}
++	if b.desktopAdapterProbes == nil {
++		b.desktopAdapterProbes = make(map[[16]byte]chan netip.AddrPort)
++	}
++	b.desktopAdapterProbes[rx] = input
++	b.desktopProbeMu.Unlock()
++	defer func() {
++		b.desktopProbeMu.Lock()
++		if b.desktopAdapterProbes[rx] == input {
++			delete(b.desktopAdapterProbes, rx)
++		}
++		b.desktopProbeMu.Unlock()
++	}()
++	if !ready() {
++		return netip.AddrPort{}, false
++	}
++	select {
++	case <-ctx.Done():
++		return netip.AddrPort{}, false
++	case <-closed:
++		return netip.AddrPort{}, false
++	case from := <-input:
++		if (previous.IsValid() && from != previous) || ctx.Err() != nil || !valid() {
++			return netip.AddrPort{}, false
++		}
++		var packet [desktopProbeSize]byte
++		copy(packet[:4], "DDI1")
++		copy(packet[4:], tx[:])
++		// Always reply from the actual ICE socket that received the request.
++		err := b.StdNetBind.Send([][]byte{packet[:]}, &wgbackend.StdNetEndpoint{AddrPort: from})
++		return from, err == nil
++	}
++}
++
++func (b *ICEBind) takeDesktopAdapterToken(token [16]byte, source netip.AddrPort) {
++	addr := source.Addr()
++	if !addr.Is4() || source.Port() == 0 || (!addr.IsGlobalUnicast() && !addr.IsLoopback()) {
++		return
++	}
++	b.desktopProbeMu.Lock()
++	defer b.desktopProbeMu.Unlock()
++	if ch := b.desktopAdapterProbes[token]; ch != nil {
++		delete(b.desktopAdapterProbes, token)
++		ch <- source
++	}
++}
+--- /dev/null
++++ b/client/iface/bind/directdesk_adapter_probe_test.go
+@@ -0,0 +1,66 @@
++//go:build !js
++
++package bind
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"testing"
++)
++
++func TestDirectDeskAdapterTokenIsSingleUse(t *testing.T) {
++	src := netip.MustParseAddrPort("127.0.0.2:49999")
++	tx := [16]byte{2}
++	rx := [16]byte{1}
++	b := &ICEBind{closedChan: make(chan struct{})}
++	ctx, cancel := context.WithCancel(t.Context())
++	active := true
++	from, ok := b.AnswerDesktopAdapterProbe(ctx, rx, tx, netip.AddrPort{}, func() bool {
++		var packet [desktopProbeSize]byte
++		copy(packet[:4], "DDI1")
++		copy(packet[4:], tx[:])
++		if !b.takeDesktopProbe(packet[:], net.UDPAddrFromAddrPort(src)) {
++			t.Fatal("ignored adapter protocol")
++		}
++		if len(b.desktopAdapterProbes) != 1 {
++			t.Fatal("incorrect token consumed the wait")
++		}
++		copy(packet[4:], rx[:])
++		b.takeDesktopProbe(packet[:], net.UDPAddrFromAddrPort(src))
++		if len(b.desktopAdapterProbes) != 0 {
++			t.Fatal("valid token remained registered")
++		}
++		b.takeDesktopProbe(packet[:], net.UDPAddrFromAddrPort(src))
++		active = false
++		return true
++	}, func() bool { return active })
++	cancel()
++	if ok || from.IsValid() || len(b.desktopAdapterProbes) != 0 {
++		t.Fatal("revoked video peer received an acknowledgement")
++	}
++	for _, tc := range []struct {
++		name     string
++		previous netip.AddrPort
++		close    bool
++	}{
++		{"changed return address", netip.MustParseAddrPort("127.0.0.3:49999"), false},
++		{"cancelled", netip.AddrPort{}, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, cancel := context.WithCancel(t.Context())
++			defer cancel()
++			_, ok := b.AnswerDesktopAdapterProbe(ctx, rx, tx, tc.previous, func() bool {
++				if tc.close {
++					cancel()
++				} else {
++					b.takeDesktopAdapterToken(rx, src)
++				}
++				return true
++			}, func() bool { return true })
++			if ok || len(b.desktopAdapterProbes) != 0 {
++				t.Fatal("invalid or cancelled round was retained")
++			}
++		})
++	}
++}
+--- a/client/iface/bind/directdesk_adapter_probe.go
++++ b/client/iface/bind/directdesk_adapter_probe.go
+@@ -3,7 +3,9 @@
+ package bind
+ 
+ import (
++	"bytes"
+ 	"context"
++	"net"
+ 	"net/netip"
+ 
+ 	"github.com/netbirdio/netbird/client/iface/wgbackend"
+@@ -68,3 +70,23 @@
+ 		ch <- source
+ 	}
+ }
++
++// Inject only WireGuard datagrams from the connected, proven UDP socket.
++// The receive queue owns each slice after submission.
++func (b *ICEBind) ReadDesktopAdapter(ctx context.Context, socket net.Conn, original netip.AddrPort) {
++	ep := &wgbackend.StdNetEndpoint{AddrPort: original}
++	var packet [65535]byte
++	for ctx.Err() == nil {
++		n, err := socket.Read(packet[:])
++		if err != nil {
++			return
++		}
++		if isWireGuardMsg(packet[:n]) {
++			b.ReceiveFromEndpoint(ctx, ep, bytes.Clone(packet[:n]))
++		}
++	}
++}
++
++func (b *ICEBind) WriteDesktopAdapter(to netip.AddrPort, packets [][]byte) error {
++	return b.StdNetBind.Send(packets, &wgbackend.StdNetEndpoint{AddrPort: to})
++}
+--- a/client/iface/directdesk_endpoint.go
++++ b/client/iface/directdesk_endpoint.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"github.com/netbirdio/netbird/client/iface/wgbackend"
+ 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++	"net/netip"
+ )
+ 
+ func (w *WGIface) desktopPeer(publicKey string) *wgbackend.Peer {
+@@ -34,3 +35,10 @@
+ 	}
+ 	return nil
+ }
++
++func (w *WGIface) ArmDesktopAdapter(key string, original, from netip.AddrPort, send func([][]byte) error) (func() bool, func()) {
++	if p := w.desktopPeer(key); p != nil {
++		return p.ArmDesktopAdapter(original, from, send)
++	}
++	return nil, nil
++}
+--- a/client/internal/peer/directdesk_adapter.go
++++ b/client/internal/peer/directdesk_adapter.go
+@@ -2,7 +2,12 @@
+ 
+ import (
+ 	"context"
++	"github.com/netbirdio/netbird/client/internal/peer/conntype"
++	"io"
++	"net"
+ 	"net/netip"
++	"sync"
++	"time"
+ 
+ 	"github.com/netbirdio/netbird/client/iface/device"
+ 	"github.com/netbirdio/netbird/client/internal/peer/worker"
+@@ -13,6 +18,9 @@
+ // lifetime belong to this peer's already negotiated direct ICE path.
+ type DesktopAdapterPath struct {
+ 	Remote netip.AddrPort
++	Direct func() bool
++	Arm    func(netip.AddrPort, net.Conn) (func() bool, func())
++	Base   func([16]byte, [16]byte, func() bool) (func(context.Context, bool) bool, func())
+ 	Valid  func() bool
+ 	Answer func(context.Context, [16]byte, [16]byte, netip.AddrPort, func() bool, func() bool) (netip.AddrPort, bool)
+ }
+@@ -37,6 +45,9 @@
+ 		return nil
+ 	}
+ 	b, ok := provider.GetBind().(interface {
++		PrepareDesktopProbe(netip.AddrPort, [16]byte, [16]byte, func() bool) (func(context.Context, bool) bool, func())
++		ReadDesktopAdapter(context.Context, net.Conn, netip.AddrPort)
++		WriteDesktopAdapter(netip.AddrPort, [][]byte) error
+ 		AnswerDesktopAdapterProbe(context.Context, [16]byte, [16]byte, netip.AddrPort, func() bool, func() bool) (netip.AddrPort, bool)
+ 	})
+ 	if !ok {
+@@ -47,7 +58,69 @@
+ 	if !addr.Is4() || dst.Port() == 0 || (!addr.IsGlobalUnicast() && !addr.IsLoopback()) {
+ 		return nil
+ 	}
++	original := netip.AddrPortFrom(addr, dst.Port())
++	arm := func(from netip.AddrPort, socket net.Conn) (func() bool, func()) {
++		conn.mu.Lock()
++		defer conn.mu.Unlock()
++		iface, ok := conn.config.WgConfig.WgInterface.(interface {
++			ArmDesktopAdapter(string, netip.AddrPort, netip.AddrPort, func([][]byte) error) (func() bool, func())
++		})
++		if !ok || !ready() || conn.currentConnPriority != conntype.ICEP2P {
++			return nil, nil
++		}
++		var send func([][]byte) error
++		if socket != nil {
++			remote, ok := socket.RemoteAddr().(*net.UDPAddr)
++			if !ok || from.IsValid() || netip.AddrPortFrom(remote.AddrPort().Addr().Unmap(), remote.AddrPort().Port()) != original {
++				return nil, nil
++			}
++			send = func(packets [][]byte) error {
++				for _, p := range packets {
++					n, err := socket.Write(p)
++					if err != nil {
++						return err
++					}
++					if n != len(p) {
++						return io.ErrShortWrite
++					}
++				}
++				return nil
++			}
++		} else {
++			if !from.Addr().Is4() || from.Port() == 0 || from == original || (!from.Addr().IsGlobalUnicast() && !from.Addr().IsLoopback()) {
++				return nil, nil
++			}
++			send = func(packets [][]byte) error { return b.WriteDesktopAdapter(from, packets) }
++		}
++		start, reset := iface.ArmDesktopAdapter(conn.config.WgConfig.RemoteKey, original, from, send)
++		if reset == nil {
++			return nil, nil
++		}
++		ctx, cancel := context.WithCancel(lifetime)
++		if socket != nil {
++			_ = socket.SetDeadline(time.Time{})
++			go b.ReadDesktopAdapter(ctx, socket, original)
++		}
++		done := sync.OnceFunc(func() {
++			reset()
++			cancel()
++			if socket != nil {
++				_ = socket.Close()
++			}
++		})
++		stop := context.AfterFunc(lifetime, done)
++		return start, func() { stop(); done() }
++	}
+ 	return &DesktopAdapterPath{
++		Arm: arm,
++		Direct: func() bool {
++			conn.mu.Lock()
++			defer conn.mu.Unlock()
++			return ready() && conn.currentConnPriority == conntype.ICEP2P
++		},
++		Base: func(tx, rx [16]byte, valid func() bool) (func(context.Context, bool) bool, func()) {
++			return b.PrepareDesktopProbe(original, tx, rx, valid)
++		},
+ 		Remote: netip.AddrPortFrom(addr, dst.Port()),
+ 		Valid: func() bool {
+ 			conn.mu.Lock()
+--- /dev/null
++++ b/directdesk-deps/wireguard-go/device/directdesk_adapter_test.go
+@@ -0,0 +1,48 @@
++package device
++
++import (
++	"github.com/netbirdio/wireguard-go/conn"
++	"net/netip"
++	"testing"
++)
++
++func TestDirectDeskAdapterBoundToPeerAndNegotiatedEndpoint(t *testing.T) {
++	orig := netip.MustParseAddrPort("192.0.2.1:1000")
++	spare := netip.MustParseAddrPort("192.0.2.2:2000")
++	other := netip.MustParseAddrPort("192.0.2.3:1000")
++	endpoint := func(a netip.AddrPort) *conn.StdNetEndpoint { return &conn.StdNetEndpoint{AddrPort: a} }
++	a, b := &Peer{}, &Peer{}
++	a.endpoint.val = endpoint(orig)
++	b.endpoint.val = endpoint(orig)
++	writer := func([][]byte) error { return nil }
++	if _, close := a.ArmDesktopAdapter(other, spare, writer); close != nil {
++		t.Fatal("accepted mismatched address")
++	}
++	start, release := a.ArmDesktopAdapter(orig, spare, writer)
++	if release == nil || a.endpoint.desktopAdapter.active || b.endpoint.desktopAdapter != nil {
++		t.Fatal("incorrect peer or activation")
++	}
++	if _, close := a.ArmDesktopAdapter(orig, other, writer); close != nil {
++		t.Fatal("replaced live lease")
++	}
++	a.SetEndpointFromPacket(endpoint(spare))
++	if desktopAddress(a.Endpoint()) != orig || !start() {
++		t.Fatal("arming changed negotiated destination")
++	}
++	a.SetEndpointFromPacket(endpoint(other))
++	if desktopAddress(a.Endpoint()) != other || start() {
++		t.Fatal("suppressed genuine roaming")
++	}
++	release()
++	a.endpoint.val = endpoint(orig)
++	_, reset := a.ArmDesktopAdapter(orig, spare, writer)
++	release()
++	if a.endpoint.desktopAdapter == nil {
++		t.Fatal("old cleanup released new lease")
++	}
++	reset()
++	a.SetEndpointFromPacket(endpoint(spare))
++	if desktopAddress(a.Endpoint()) != orig {
++		t.Fatal("late packet recaptured route")
++	}
++}
+--- a/directdesk-deps/wireguard-go/device/peer.go
++++ b/directdesk-deps/wireguard-go/device/peer.go
+@@ -8,6 +8,7 @@
+ import (
+ 	"container/list"
+ 	"errors"
++	"net/netip"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -32,6 +33,7 @@
+ 		disableRoaming bool
+ 		cleared        bool
+ 		desktopHandoff *desktopHandoff
++		desktopAdapter *desktopAdapter
+ 	}
+ 
+ 	timers struct {
+@@ -134,9 +136,16 @@
+ 		endpoint.ClearSrc()
+ 		peer.endpoint.clearSrcOnTx = false
+ 	}
++	adapter := peer.endpoint.desktopAdapter
++	useAdapter := adapter != nil && adapter.active && desktopAddress(endpoint) == adapter.original
+ 	peer.endpoint.Unlock()
+ 
+-	err := peer.device.net.bind.Send(buffers, endpoint)
++	var err error
++	if useAdapter {
++		err = adapter.send(buffers)
++	} else {
++		err = peer.device.net.bind.Send(buffers, endpoint)
++	}
+ 	if err == nil {
+ 		var totalLen uint64
+ 		for _, b := range buffers {
+@@ -314,6 +323,11 @@
+ 	if peer.endpoint.disableRoaming {
+ 		return
+ 	}
++	if a := peer.endpoint.desktopAdapter; a != nil && a.from.IsValid() && desktopAddress(endpoint) == a.from {
++		// The packet has passed WireGuard authentication. Deliver it normally;
++		// keep the negotiated ICE address as the identity of this direct path.
++		return
++	}
+ 	if h := peer.endpoint.desktopHandoff; h != nil {
+ 		dst := endpoint.DstToString()
+ 		if !time.Now().Before(h.until) {
+@@ -336,3 +350,47 @@
+ 	}
+ 	peer.endpoint.clearSrcOnTx = true
+ }
++
++type desktopAdapter struct {
++	original, from netip.AddrPort
++	send           func([][]byte) error
++	active         bool // protected by this peer's endpoint lock
++}
++
++func desktopAddress(ep conn.Endpoint) netip.AddrPort {
++	if e, ok := ep.(*conn.StdNetEndpoint); ok {
++		return netip.AddrPortFrom(e.Addr().Unmap(), e.Port())
++	}
++	return netip.AddrPort{}
++}
++
++// Arm the receive side before either partner transmits through the spare NIC.
++// Only this peer's already encrypted outgoing batches can reach the writer.
++func (p *Peer) ArmDesktopAdapter(original, from netip.AddrPort, send func([][]byte) error) (func() bool, func()) {
++	p.endpoint.Lock()
++	defer p.endpoint.Unlock()
++	if send == nil || !original.IsValid() || original == from || p.endpoint.desktopAdapter != nil || desktopAddress(p.endpoint.val) != original {
++		return nil, nil
++	}
++	a := &desktopAdapter{original: original, from: from, send: send}
++	p.endpoint.desktopAdapter = a
++	activate := func() bool {
++		p.endpoint.Lock()
++		defer p.endpoint.Unlock()
++		if p.endpoint.desktopAdapter != a || desktopAddress(p.endpoint.val) != original {
++			return false
++		}
++		a.active = true
++		return true
++	}
++	return activate, func() {
++		p.endpoint.Lock()
++		defer p.endpoint.Unlock()
++		if p.endpoint.desktopAdapter == a {
++			p.endpoint.desktopAdapter = nil
++			if a.from.IsValid() && desktopAddress(p.endpoint.val) == original {
++				p.endpoint.desktopHandoff = &desktopHandoff{previous: a.from.String(), selected: original.String(), until: time.Now().Add(2 * time.Second)}
++			}
++		}
++	}
++}
+--- a/client/iface/directdesk_endpoint.go
++++ b/client/iface/directdesk_endpoint.go
+@@ -36,9 +36,9 @@
+ 	return nil
+ }
+ 
+-func (w *WGIface) ArmDesktopAdapter(key string, original, from netip.AddrPort, send func([][]byte) error) (func() bool, func()) {
++func (w *WGIface) WatchDesktopAdapter(key string, original, from netip.AddrPort, send func([][]byte) error, wake chan<- struct{}) (func() bool, func()) {
+ 	if p := w.desktopPeer(key); p != nil {
+-		return p.ArmDesktopAdapter(original, from, send)
++		return p.WatchDesktopAdapter(original, from, send, wake)
+ 	}
+ 	return nil, nil
+ }
+--- a/client/internal/peer/directdesk_adapter.go
++++ b/client/internal/peer/directdesk_adapter.go
+@@ -19,6 +19,8 @@
+ type DesktopAdapterPath struct {
+ 	Remote netip.AddrPort
+ 	Direct func() bool
++	Park   func(net.Conn) (func() bool, func())
++	Watch  func(netip.AddrPort, chan<- struct{}) (func() bool, func())
+ 	Arm    func(netip.AddrPort, net.Conn) (func() bool, func())
+ 	Base   func([16]byte, [16]byte, func() bool) (func(context.Context, bool) bool, func())
+ 	Valid  func() bool
+@@ -59,11 +61,11 @@
+ 		return nil
+ 	}
+ 	original := netip.AddrPortFrom(addr, dst.Port())
+-	arm := func(from netip.AddrPort, socket net.Conn) (func() bool, func()) {
++	arm := func(from netip.AddrPort, socket net.Conn, wake chan<- struct{}, parked bool) (func() bool, func()) {
+ 		conn.mu.Lock()
+ 		defer conn.mu.Unlock()
+ 		iface, ok := conn.config.WgConfig.WgInterface.(interface {
+-			ArmDesktopAdapter(string, netip.AddrPort, netip.AddrPort, func([][]byte) error) (func() bool, func())
++			WatchDesktopAdapter(string, netip.AddrPort, netip.AddrPort, func([][]byte) error, chan<- struct{}) (func() bool, func())
+ 		})
+ 		if !ok || !ready() || conn.currentConnPriority != conntype.ICEP2P {
+ 			return nil, nil
+@@ -92,14 +94,28 @@
+ 			}
+ 			send = func(packets [][]byte) error { return b.WriteDesktopAdapter(from, packets) }
+ 		}
+-		start, reset := iface.ArmDesktopAdapter(conn.config.WgConfig.RemoteKey, original, from, send)
++		start, reset := iface.WatchDesktopAdapter(conn.config.WgConfig.RemoteKey, original, from, send, wake)
+ 		if reset == nil {
+ 			return nil, nil
+ 		}
+ 		ctx, cancel := context.WithCancel(lifetime)
+ 		if socket != nil {
+-			_ = socket.SetDeadline(time.Time{})
+-			go b.ReadDesktopAdapter(ctx, socket, original)
++			read := sync.OnceFunc(func() {
++				_ = socket.SetDeadline(time.Time{})
++				go b.ReadDesktopAdapter(ctx, socket, original)
++			})
++			if parked {
++				armWriter := start
++				start = func() bool {
++					if ctx.Err() != nil || !armWriter() {
++						return false
++					}
++					read()
++					return true
++				}
++			} else {
++				read()
++			}
+ 		}
+ 		done := sync.OnceFunc(func() {
+ 			reset()
+@@ -112,7 +128,14 @@
+ 		return start, func() { stop(); done() }
+ 	}
+ 	return &DesktopAdapterPath{
+-		Arm: arm,
++		Arm:  func(from netip.AddrPort, socket net.Conn) (func() bool, func()) { return arm(from, socket, nil, false) },
++		Park: func(socket net.Conn) (func() bool, func()) { return arm(netip.AddrPort{}, socket, nil, true) },
++		Watch: func(from netip.AddrPort, wake chan<- struct{}) (func() bool, func()) {
++			if wake == nil {
++				return nil, nil
++			}
++			return arm(from, nil, wake, false)
++		},
+ 		Direct: func() bool {
+ 			conn.mu.Lock()
+ 			defer conn.mu.Unlock()
+--- a/directdesk-deps/wireguard-go/device/directdesk_adapter_test.go
++++ b/directdesk-deps/wireguard-go/device/directdesk_adapter_test.go
+@@ -18,7 +18,15 @@
+ 	if _, close := a.ArmDesktopAdapter(other, spare, writer); close != nil {
+ 		t.Fatal("accepted mismatched address")
+ 	}
+-	start, release := a.ArmDesktopAdapter(orig, spare, writer)
++	wake := make(chan struct{}, 1)
++	start, release := a.WatchDesktopAdapter(orig, spare, writer, wake)
++	b.SetEndpointFromPacket(endpoint(spare))
++	a.SetEndpointFromPacket(endpoint(orig))
++	select {
++	case <-wake:
++		t.Fatal("unrelated endpoint or peer woke standby")
++	default:
++	}
+ 	if release == nil || a.endpoint.desktopAdapter.active || b.endpoint.desktopAdapter != nil {
+ 		t.Fatal("incorrect peer or activation")
+ 	}
+@@ -26,7 +34,12 @@
+ 		t.Fatal("replaced live lease")
+ 	}
+ 	a.SetEndpointFromPacket(endpoint(spare))
+-	if desktopAddress(a.Endpoint()) != orig || !start() {
++	select {
++	case <-wake:
++	default:
++		t.Fatal("peer's authenticated spare did not wake standby")
++	}
++	if a.endpoint.desktopAdapter.active || desktopAddress(a.Endpoint()) != orig || !start() {
+ 		t.Fatal("arming changed negotiated destination")
+ 	}
+ 	a.SetEndpointFromPacket(endpoint(other))
+--- a/directdesk-deps/wireguard-go/device/peer.go
++++ b/directdesk-deps/wireguard-go/device/peer.go
+@@ -324,6 +324,12 @@
+ 		return
+ 	}
+ 	if a := peer.endpoint.desktopAdapter; a != nil && a.from.IsValid() && desktopAddress(endpoint) == a.from {
++		if !a.active && a.wake != nil {
++			select {
++			case a.wake <- struct{}{}:
++			default:
++			}
++		}
+ 		// The packet has passed WireGuard authentication. Deliver it normally;
+ 		// keep the negotiated ICE address as the identity of this direct path.
+ 		return
+@@ -354,6 +360,7 @@
+ type desktopAdapter struct {
+ 	original, from netip.AddrPort
+ 	send           func([][]byte) error
++	wake           chan<- struct{}
+ 	active         bool // protected by this peer's endpoint lock
+ }
+ 
+@@ -367,12 +374,16 @@
+ // Arm the receive side before either partner transmits through the spare NIC.
+ // Only this peer's already encrypted outgoing batches can reach the writer.
+ func (p *Peer) ArmDesktopAdapter(original, from netip.AddrPort, send func([][]byte) error) (func() bool, func()) {
++	return p.WatchDesktopAdapter(original, from, send, nil)
++}
++
++func (p *Peer) WatchDesktopAdapter(original, from netip.AddrPort, send func([][]byte) error, wake chan<- struct{}) (func() bool, func()) {
+ 	p.endpoint.Lock()
+ 	defer p.endpoint.Unlock()
+ 	if send == nil || !original.IsValid() || original == from || p.endpoint.desktopAdapter != nil || desktopAddress(p.endpoint.val) != original {
+ 		return nil, nil
+ 	}
+-	a := &desktopAdapter{original: original, from: from, send: send}
++	a := &desktopAdapter{original: original, from: from, send: send, wake: wake}
+ 	p.endpoint.desktopAdapter = a
+ 	activate := func() bool {
+ 		p.endpoint.Lock()
+diff --git a/client/grpc/dialer.go b/client/grpc/dialer.go
+index 9a6bc06..fd8d6a0 100644
+--- a/client/grpc/dialer.go
++++ b/client/grpc/dialer.go
+@@ -5,7 +5,6 @@ import (
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"fmt"
+-	"runtime"
+ 	"time"
+ 
+ 	"github.com/cenkalti/backoff/v4"
+@@ -26,21 +25,22 @@ func Backoff(ctx context.Context) backoff.BackOff {
+ 	return backoff.WithContext(b, ctx)
+ }
+ 
++func controlTLSConfig() *tls.Config {
++	certPool, err := x509.SystemCertPool()
++	if err != nil || certPool == nil {
++		log.Debugf("System cert pool not available; falling back to embedded cert, error: %v", err)
++		certPool = embeddedroots.Get()
++	}
++	return &tls.Config{RootCAs: certPool}
++}
++
+ // CreateConnection creates a gRPC client connection with the appropriate transport options.
+ // The component parameter specifies the WebSocket proxy component path (e.g., "/management", "/signal").
+ func CreateConnection(ctx context.Context, addr string, tlsEnabled bool, component string, extraOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
+ 	transportOption := grpc.WithTransportCredentials(insecure.NewCredentials())
+-	// for js, the outer websocket layer takes care of tls
+-	if tlsEnabled && runtime.GOOS != "js" {
+-		certPool, err := x509.SystemCertPool()
+-		if err != nil || certPool == nil {
+-			log.Debugf("System cert pool not available; falling back to embedded cert, error: %v", err)
+-			certPool = embeddedroots.Get()
+-		}
+-
+-		transportOption = grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+-			RootCAs: certPool,
+-		}))
++	// WebSocket transports verify TLS in the outer connection.
++	if tlsEnabled && !controlUsesWebSocket(tlsEnabled, component) {
++		transportOption = grpc.WithTransportCredentials(credentials.NewTLS(controlTLSConfig()))
+ 	}
+ 
+ 	connCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+diff --git a/client/grpc/dialer_generic.go b/client/grpc/dialer_generic.go
+index 72b3538..278b37f 100644
+--- a/client/grpc/dialer_generic.go
++++ b/client/grpc/dialer_generic.go
+@@ -21,19 +21,21 @@ type Sweeper interface {
+ 	StartDial(ctx context.Context) *sweep.Dial
+ }
+ 
+-func WithCustomDialer(_ bool, _ string) grpc.DialOption {
+-	return grpc.WithContextDialer(dialContext)
++func WithCustomDialer(tlsEnabled bool, component string) grpc.DialOption {
++	return grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
++		return dialComponent(ctx, addr, tlsEnabled, component)
++	})
+ }
+ 
+ // WithSweeper dials like WithCustomDialer but registers connections and
+ // dials with the sweeper. Append it after WithCustomDialer: gRPC applies
+ // dial options in order, so the later context dialer wins.
+-func WithSweeper(sweeper Sweeper) grpc.DialOption {
++func WithSweeper(sweeper Sweeper, tlsEnabled bool, component string) grpc.DialOption {
+ 	return grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+ 		dial := sweeper.StartDial(ctx)
+ 		defer dial.Release()
+ 
+-		conn, err := dialContext(dial.Ctx(), addr)
++		conn, err := dialComponent(dial.Ctx(), addr, tlsEnabled, component)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+diff --git a/client/grpc/dialer_js.go b/client/grpc/dialer_js.go
+index 4ff4ceb..79c2db6 100644
+--- a/client/grpc/dialer_js.go
++++ b/client/grpc/dialer_js.go
+@@ -21,6 +21,8 @@ func WithCustomDialer(tlsEnabled bool, component string) grpc.DialOption {
+ }
+ 
+ // WithSweeper is a no-op on WASM/JS: there is no network change signal.
+-func WithSweeper(_ Sweeper) grpc.DialOption {
++func WithSweeper(_ Sweeper, _ bool, _ string) grpc.DialOption {
+ 	return grpc.EmptyDialOption{}
+ }
++
++func controlUsesWebSocket(_ bool, _ string) bool { return true }
+diff --git a/client/grpc/dialer_websocket.go b/client/grpc/dialer_websocket.go
+new file mode 100644
+index 0000000..fafbf2d
+--- /dev/null
++++ b/client/grpc/dialer_websocket.go
+@@ -0,0 +1,56 @@
++//go:build !js
++
++package grpc
++
++import (
++	"context"
++	"crypto/tls"
++	"net"
++	"net/http"
++	"net/url"
++
++	"github.com/coder/websocket"
++	"github.com/netbirdio/netbird/util/wsproxy"
++)
++
++// DirectDesk sets this at build time for a deployment behind an HTTPS
++// endpoint that supports WebSocket upgrades and does not forward gRPC.
++var directdeskControlTransport string
++
++func controlUsesWebSocket(tlsEnabled bool, component string) bool {
++	return tlsEnabled && directdeskControlTransport == "websocket" &&
++		(component == wsproxy.ManagementComponent || component == wsproxy.SignalComponent)
++}
++
++func dialComponent(ctx context.Context, addr string, tlsEnabled bool, component string) (net.Conn, error) {
++	if !controlUsesWebSocket(tlsEnabled, component) {
++		return dialContext(ctx, addr)
++	}
++	return dialWebSocket(ctx, addr, component, controlTLSConfig())
++}
++
++func dialWebSocket(ctx context.Context, addr, component string, tlsConfig *tls.Config) (net.Conn, error) {
++	protocols := new(http.Protocols)
++	protocols.SetHTTP1(true)
++	transport := &http.Transport{
++		Protocols:       protocols,
++		TLSClientConfig: tlsConfig,
++		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
++			return dialContext(ctx, address)
++		},
++	}
++	client := &http.Client{
++		Transport: transport,
++		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
++			return http.ErrUseLastResponse
++		},
++	}
++	endpoint := url.URL{Scheme: "wss", Host: addr, Path: wsproxy.ProxyPath + component}
++	conn, _, err := websocket.Dial(ctx, endpoint.String(), &websocket.DialOptions{HTTPClient: client})
++	if err != nil {
++		return nil, err
++	}
++	// gRPC cancels the dial context after establishing a connection. gRPC
++	// owns the returned connection and closes it when the channel ends.
++	return websocket.NetConn(context.Background(), conn, websocket.MessageBinary), nil
++}
+diff --git a/client/grpc/dialer_websocket_test.go b/client/grpc/dialer_websocket_test.go
+new file mode 100644
+index 0000000..285eaa5
+--- /dev/null
++++ b/client/grpc/dialer_websocket_test.go
+@@ -0,0 +1,85 @@
++//go:build !js
++
++package grpc
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	internalgrpc "google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/health"
++	healthpb "google.golang.org/grpc/health/grpc_health_v1"
++	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/status"
++
++	"github.com/netbirdio/netbird/util/wsproxy"
++	wsserver "github.com/netbirdio/netbird/util/wsproxy/server"
++)
++
++func TestDirectDeskWebSocketControl(t *testing.T) {
++	previous := directdeskControlTransport
++	directdeskControlTransport = "websocket"
++	t.Cleanup(func() { directdeskControlTransport = previous })
++
++	handler := internalgrpc.NewServer(internalgrpc.UnaryInterceptor(
++		func(ctx context.Context, request any, _ *internalgrpc.UnaryServerInfo, next internalgrpc.UnaryHandler) (any, error) {
++			values := metadata.ValueFromIncomingContext(ctx, "authorization")
++			if len(values) != 1 || values[0] != "Bearer fixture-only" {
++				return nil, status.Error(codes.Unauthenticated, "authentication required")
++			}
++			return next(ctx, request)
++		}))
++	healthpb.RegisterHealthServer(handler, health.NewServer())
++	t.Cleanup(handler.Stop)
++	mux := http.NewServeMux()
++	for _, component := range []string{wsproxy.ManagementComponent, wsproxy.SignalComponent} {
++		mux.Handle(wsproxy.ProxyPath+component, wsserver.New(handler).Handler())
++	}
++	// An HTTP/1.1 HTTPS ingress with only the WebSocket routes published.
++	server := httptest.NewTLSServer(mux)
++	t.Cleanup(server.Close)
++	addr := strings.TrimPrefix(server.URL, "https://")
++	roots := x509.NewCertPool()
++	roots.AddCert(server.Certificate())
++	trusted := &tls.Config{RootCAs: roots}
++
++	for _, component := range []string{wsproxy.ManagementComponent, wsproxy.SignalComponent} {
++		t.Run(component, func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++			defer cancel()
++			channel, err := CreateConnection(ctx, addr, true, component, internalgrpc.WithContextDialer(
++				func(ctx context.Context, address string) (net.Conn, error) {
++					return dialWebSocket(ctx, address, component, trusted)
++				}))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer channel.Close()
++			client := healthpb.NewHealthClient(channel)
++			request := &healthpb.HealthCheckRequest{}
++			if _, err := client.Check(ctx, request); status.Code(err) != codes.Unauthenticated {
++				t.Fatalf("unauthorized request: %v", err)
++			}
++			if _, err := client.Check(metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer fixture-only"), request); err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	if conn, err := dialWebSocket(ctx, addr, wsproxy.ManagementComponent, &tls.Config{}); err == nil {
++		conn.Close()
++		t.Fatal("accepted a certificate outside trusted roots")
++	}
++	if controlUsesWebSocket(false, wsproxy.ManagementComponent) || controlUsesWebSocket(true, wsproxy.FlowComponent) {
++		t.Fatal("WebSocket mode escaped the TLS-only management and signal scope")
++	}
++}
+diff --git a/shared/management/client/grpc.go b/shared/management/client/grpc.go
+index c20fe4b..161d350 100644
+--- a/shared/management/client/grpc.go
++++ b/shared/management/client/grpc.go
+@@ -151,7 +151,7 @@ func NewClient(ctx context.Context, addr string, ourPrivateKey wgtypes.Key, tlsE
+ 		log.Infof("management gRPC max receive message size set to %d bytes", maxSize)
+ 	}
+ 	if c.netMgr != nil {
+-		extraOpts = append(extraOpts, nbgrpc.WithSweeper(c.netMgr))
++		extraOpts = append(extraOpts, nbgrpc.WithSweeper(c.netMgr, tlsEnabled, wsproxy.ManagementComponent))
+ 	}
+ 
+ 	var conn *grpc.ClientConn
+diff --git a/shared/signal/client/grpc.go b/shared/signal/client/grpc.go
+index 4efa8dd..da8916d 100644
+--- a/shared/signal/client/grpc.go
++++ b/shared/signal/client/grpc.go
+@@ -144,7 +144,7 @@ func NewClient(ctx context.Context, addr string, key wgtypes.Key, tlsEnabled boo
+ 
+ 	var extraOpts []grpc.DialOption
+ 	if c.netMgr != nil {
+-		extraOpts = append(extraOpts, nbgrpc.WithSweeper(c.netMgr))
++		extraOpts = append(extraOpts, nbgrpc.WithSweeper(c.netMgr, tlsEnabled, wsproxy.SignalComponent))
+ 	}
+ 
+ 	var conn *grpc.ClientConn

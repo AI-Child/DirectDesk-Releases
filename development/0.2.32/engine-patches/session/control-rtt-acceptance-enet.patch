@@ -1,0 +1,99 @@
+--- a/include/enet/enet.h
++++ b/include/enet/enet.h
+@@ -11,6 +11,7 @@
+ #endif
+ 
+ #include <stdlib.h>
++#include <stdint.h>
+ 
+ #if defined(_WIN32) && !defined(NXDK)
+ #include "enet/win32.h"
+@@ -159,6 +160,7 @@
+    enet_uint16  reliableSequenceNumber;
+    enet_uint16  unreliableSequenceNumber;
+    enet_uint32  sentTime;
++   uint64_t     measuredSendTicks;
+    enet_uint32  roundTripTimeout;
+    enet_uint32  queueTime;
+    enet_uint32  fragmentOffset;
+@@ -307,6 +309,10 @@
+    enet_uint32   lastRoundTripTimeVariance;
+    enet_uint32   highestRoundTripTimeVariance;
+    enet_uint32   roundTripTime;            /**< mean round trip time (RTT), in milliseconds, between sending a reliable packet and receiving its acknowledgement */
++   enet_uint32   measuredAcks;             /**< optional acceptance counter for acknowledged reliable packets */
++   enet_uint32   measuredAcksOverFourMs;
++   enet_uint32   measuredAckWorstUs;
++   int           measureAcks;
+    enet_uint32   roundTripTimeVariance;
+    enet_uint32   mtu;
+    enet_uint32   windowSize;
+--- a/protocol.c
++++ b/protocol.c
+@@ -8,6 +8,9 @@
+ #include "enet/utility.h"
+ #include "enet/time.h"
+ #include "enet/enet.h"
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ 
+ static const size_t commandSizes [ENET_PROTOCOL_COMMAND_COUNT] =
+ {
+@@ -247,6 +250,26 @@
+ 
+     if (outgoingCommand == NULL)
+       return ENET_PROTOCOL_COMMAND_NONE;
++
++#ifdef _WIN32
++    if (peer -> measureAcks && peer -> state == ENET_PEER_STATE_CONNECTED && outgoingCommand -> measuredSendTicks)
++    {
++        LARGE_INTEGER now, frequency;
++        if (QueryPerformanceCounter (& now) && QueryPerformanceFrequency (& frequency) &&
++            frequency.QuadPart > 0 && (uint64_t) now.QuadPart >= outgoingCommand -> measuredSendTicks)
++        {
++            uint64_t ticks = (uint64_t) now.QuadPart - outgoingCommand -> measuredSendTicks;
++            uint64_t rate = (uint64_t) frequency.QuadPart;
++            enet_uint32 elapsedUs = ticks / rate >= 60 ? 60000000 :
++                (enet_uint32) ((ticks * 1000000 + rate - 1) / rate);
++            elapsedUs = ENET_MAX (elapsedUs, 1);
++            ++ peer -> measuredAcks;
++            if (elapsedUs > 4000)
++              ++ peer -> measuredAcksOverFourMs;
++            peer -> measuredAckWorstUs = ENET_MAX (peer -> measuredAckWorstUs, elapsedUs);
++        }
++    }
++#endif
+ 
+     if (channelID < peer -> channelCount)
+     {
+@@ -1506,6 +1529,17 @@
+ 
+           ++ outgoingCommand -> sendAttempts;
+ 
++#ifdef _WIN32
++          // Time the first send through its acknowledgement, including
++          // retransmissions, without changing ENet's protocol clock.
++          if (outgoingCommand -> sendAttempts == 1)
++          {
++              LARGE_INTEGER now;
++              outgoingCommand -> measuredSendTicks = peer -> measureAcks && QueryPerformanceCounter (& now) ?
++                  (uint64_t) now.QuadPart : 0;
++          }
++#endif
++
+           if (outgoingCommand -> roundTripTimeout == 0) {
+              outgoingCommand -> roundTripTimeout = peer -> roundTripTime + ENET_MIN (peer -> roundTripTime, 4 * ENET_MAX (1, peer -> roundTripTimeVariance));
+              outgoingCommand -> roundTripTimeout = ENET_MIN (outgoingCommand -> roundTripTimeout, peer->timeoutMaximum / 5);
+--- a/peer.c
++++ b/peer.c
+@@ -420,6 +420,10 @@
+     peer -> highestRoundTripTimeVariance = 0;
+     peer -> roundTripTime = ENET_PEER_DEFAULT_ROUND_TRIP_TIME;
+     peer -> roundTripTimeVariance = 0;
++    peer -> measuredAcks = 0;
++    peer -> measuredAcksOverFourMs = 0;
++    peer -> measuredAckWorstUs = 0;
++    peer -> measureAcks = 0;
+     peer -> mtu = peer -> host -> mtu;
+     peer -> reliableDataInTransit = 0;
+     peer -> outgoingReliableSequenceNumber = 0;

@@ -1,0 +1,58 @@
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -327,6 +327,8 @@
+   private appId: number = 0;
+   private appName: string = '';
+   @State private desktopInput: boolean = false;
++  @State private toolsRightEdge: boolean = false;
++  @State private toolsVerticalFraction: number = 0.42;
+   @State private pointerX: number = 0.5;
+   @State private pointerY: number = 0.5;
+   @State private pointerVisible: boolean = true;
+@@ -3170,10 +3172,23 @@
+         if (this.desktopInput && this.streamWindowFocused) {
+           DesktopMouseDock({
+             trackpad:this.viewModel.touchMode === TouchMode.TRACKPAD,
+-            compact:this.viewModel.displayInfo.screenWidth < 380,
+-            side:this.xComponentAlignment === Alignment.Center &&
+-              (this.viewModel.displayInfo.screenWidth - this.getXComponentWidthVp()) / 2 >= 72 &&
+-              this.viewModel.displayInfo.screenHeight >= 255 && this.xComponentOffsetX === 0 && this.videoScale === 1,
++            viewportWidth:this.videoViewportWidthVp || this.viewModel.displayInfo.screenWidth,
++            viewportHeight:this.videoViewportHeightVp || this.viewModel.displayInfo.screenHeight,
++            rightEdge:$toolsRightEdge, verticalFraction:$toolsVerticalFraction,
++            readLatency: (): number => this.viewModel.getSession()?.getStats().networkLatency ?? 0,
++            keyboard:(system:boolean) => {
++              this.touchInputHandler.cancelActiveInput();
++              this.panZoomHandler.cancelActiveGesture();
++              if (system) {
++                this.showVirtualKeyboard = false;
++                this.imePanelLocked = true;
++                this.imeManager.setLocked(true);
++                this.imeManager.show();
++              } else {
++                this.showVirtualKeyboard = true;
++              }
++            },
++            settings:() => this.showStreamMenu(),
+             switchMode:(pad: boolean) => {
+               this.pointerVisible = true;
+               this.isTouchOverrideEnabled = false;
+@@ -3184,12 +3199,13 @@
+             button:(key: number, down: boolean) => { this.dockButton(key, down); },
+             scroll:(units: number) => { this.positionDesktopPointer(); MoonBridge.sendMouseHighResScroll(units); }
+           })
++        } else if (!this.desktopInput) {
++          SessionNetworkButton({
++            viewportHeight: this.viewModel.displayInfo.screenHeight,
++            readLatency: (): number => this.viewModel.getSession()?.getStats().networkLatency ?? 0,
++            openControls: (): void => { this.showStreamMenu(); }
++          })
+         }
+-        SessionNetworkButton({
+-          viewportHeight: this.viewModel.displayInfo.screenHeight,
+-          readLatency: (): number => this.viewModel.getSession()?.getStats().networkLatency ?? 0,
+-          openControls: (): void => { this.showStreamMenu(); }
+-        })
+       }
+ 
+       // 系统键盘输入面板

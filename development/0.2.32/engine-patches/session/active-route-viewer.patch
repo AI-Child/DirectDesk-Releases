@@ -1,0 +1,101 @@
+diff --git a/app/streaming/session.h b/app/streaming/session.h
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -137,7 +137,7 @@
+ signals:
+     void stageStarting(QString stage);
+ 
+-    void stageFailed(QString stage, int errorCode, QString failingPorts, bool retryRoute);
++    void stageFailed(QString stage, int errorCode, QString failingPorts, int routeExitCode);
+ 
+     void connectionStarted();
+ 
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -87,7 +87,7 @@
+     if (stage == STAGE_RTSP_HANDSHAKE && qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" &&
+             qgetenv("DIRECTDESK_REPORT_RTSP_FAILURE") == "1" &&
+             (errorCode == WSAECONNRESET || errorCode == WSAECONNABORTED || errorCode == WSAETIMEDOUT)) {
+-        emit s_ActiveSession->stageFailed(name, errorCode, QString(), true);
++        emit s_ActiveSession->stageFailed(name, errorCode, QString(), 75);
+         return;
+     }
+ #endif
+@@ -97,13 +97,20 @@
+ 
+     char failingPorts[128];
+     LiStringifyPortFlags(portFlags, ", ", failingPorts, sizeof(failingPorts));
+-    emit s_ActiveSession->stageFailed(name, errorCode, QString(failingPorts), false);
++    emit s_ActiveSession->stageFailed(name, errorCode, QString(failingPorts), 0);
+ }
+ 
+ void Session::clConnectionTerminated(int errorCode)
+ {
++    bool recoverControl = false;
++#ifdef Q_OS_WIN32
++    recoverControl = errorCode == ML_ERROR_CONTROL_TIMEOUT &&
++            qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" && qgetenv("DIRECTDESK_REPORT_RTSP_FAILURE") == "1";
++#endif
+     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
+-    s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
++    if (!recoverControl) {
++        s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
++    }
+ 
+     // Display the termination dialog if this was not intended
+     switch (errorCode) {
+@@ -138,6 +145,13 @@
+                                                  tr("Try disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution."));
+         break;
+ 
++    case ML_ERROR_CONTROL_TIMEOUT:
++        if (recoverControl) {
++            s_ActiveSession->m_UnexpectedTermination = true;
++            emit s_ActiveSession->stageFailed(QString(), errorCode, QString(), 76);
++            break;
++        }
++        Q_FALLTHROUGH();
+     default:
+         s_ActiveSession->m_UnexpectedTermination = true;
+ 
+diff --git a/app/gui/StreamSegue.qml b/app/gui/StreamSegue.qml
+--- a/app/gui/StreamSegue.qml
++++ b/app/gui/StreamSegue.qml
+@@ -13,7 +13,7 @@
+                                            qsTr("Starting %1...").arg(appName)
+     property bool isResume : false
+     property bool quitAfter : false
+-    property bool retryRoute : false
++    property int routeExitCode : 0
+ 
+     function stageStarting(stage)
+     {
+@@ -21,10 +21,10 @@
+         stageText = qsTr("Starting %1...").arg(stage)
+     }
+ 
+-    function stageFailed(stage, errorCode, failingPorts, recoverable)
+-    {
+-        if (quitAfter && recoverable) {
+-            retryRoute = true
++    function stageFailed(stage, errorCode, failingPorts, recoveryCode)
++    {
++        if (quitAfter && recoveryCode) {
++            routeExitCode = recoveryCode
+             return
+         }
+         // Display the error dialog after Session::exec() returns
+@@ -78,10 +78,10 @@
+             stackView.pop()
+         }
+ 
+-        if (quitAfter && retryRoute) {
++        if (quitAfter && routeExitCode) {
+             // The launcher checks the same device and may open one further stream.
+             // Wait for sessionFinished so the failed attempt releases its resources.
+-            Qt.exit(75)
++            Qt.exit(routeExitCode)
+         }
+         else if (quitAfter && !streamSegueErrorDialog.text) {
+             // If this was a CLI launch without errors, exit now

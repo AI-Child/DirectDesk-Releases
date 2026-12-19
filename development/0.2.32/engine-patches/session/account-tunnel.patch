@@ -1,0 +1,21 @@
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1739,7 +1739,17 @@
+         hostInfo.rtspSessionUrl = rtspSessionUrlStr.data();
+     }
+ 
+-    if (m_Preferences->packetSize != 0) {
++    if (hostnameStr == "127.0.0.2" && qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1") {
++        // The loopback bridge hides the encrypted tunnel from Qt's interface detection.
++        // Leave room inside its default 1280-byte MTU for IP, UDP and video headers.
++        const int tunnelPacketSize = 1184;
++        const int requested = m_Preferences->packetSize;
++        m_StreamConfig.streamingRemotely = STREAM_CFG_REMOTE;
++        m_StreamConfig.packetSize = requested > 0 ? qMin(requested, tunnelPacketSize) : tunnelPacketSize;
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DirectDesk tunnel video packet size: %d bytes",
++                    m_StreamConfig.packetSize);
++    }
++    else if (m_Preferences->packetSize != 0) {
+         // Override default packet size and remote streaming detection
+         // NB: Using STREAM_CFG_AUTO will cap our packet size at 1024 for remote hosts.
+         m_StreamConfig.streamingRemotely = STREAM_CFG_LOCAL;

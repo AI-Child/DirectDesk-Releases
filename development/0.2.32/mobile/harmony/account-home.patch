@@ -1,0 +1,181 @@
+--- a/entry/src/main/ets/components/PcListTitleBar.ets
++++ b/entry/src/main/ets/components/PcListTitleBar.ets
+@@ -48,17 +48,26 @@
+ 
+   build() {
+     Row() {
++      Button({ type: ButtonType.Circle }) {
++        Image($r('app.media.ic_scan'))
++          .width(AppSizes.IconMedium)
++          .height(AppSizes.IconMedium)
++          .fillColor(AppColors.Primary)
++      }
++      .width(44)
++      .height(44)
++      .backgroundColor(AppColors.Surface)
++      .borderWidth(1)
++      .borderColor(AppColors.CardBorder)
++      .flexShrink(0)
++      .margin({ right: AppSpacing.Small })
++      .onClick(() => {
++        this.config.onScanImport();
++      })
++      .accessibilityText('扫码登录')
++      .id('accountQrMenu')
+       Column() {
+         Row() {
+-          // 应用图标/Logo - 使用 V+ Logo
+-          Image($r('app.media.vplus'))
+-            .width(44)
+-            .height(44)
+-            .borderRadius(12)
+-            .objectFit(ImageFit.Cover)
+-            .margin({ right: AppSpacing.Medium })
+-            .flexShrink(0)
+-
+           Column() {
+             Text('我的设备')
+               .fontSize(AppSizes.FontLargeTitle)
+@@ -116,27 +125,6 @@
+         this.config.onAboutClick();
+       })
+ 
+-      if (this.config.showScanImport !== false) {
+-        // 扫码导入按钮
+-        Button({ type: ButtonType.Circle }) {
+-          Image($r('app.media.ic_scan'))
+-            .width(AppSizes.IconMedium)
+-            .height(AppSizes.IconMedium)
+-            .fillColor(AppColors.Primary)
+-        }
+-        .width(44)
+-        .height(44)
+-        .backgroundColor(AppColors.Surface)
+-        .borderWidth(1)
+-        .borderColor(AppColors.CardBorder)
+-        .flexShrink(0)
+-        .margin({ right: AppSpacing.Small })
+-        .onClick(() => {
+-          this.config.onScanImport();
+-        })
+-        .accessibilityText('扫一扫，登录其他设备或导入配置')
+-      }
+-
+       // 设置按钮
+       Button({ type: ButtonType.Circle }) {
+         Image($r('app.media.ic_settings'))
+--- a/entry/src/main/ets/pages/PcListPageV2.ets
++++ b/entry/src/main/ets/pages/PcListPageV2.ets
+@@ -1,3 +1,4 @@
++import { PhonePeer } from '../service/network/PhoneAccount';
+ import { PhoneAccountPanel } from '../components/PhoneAccountPanel';
+ /*
+  * Moonlight for HarmonyOS
+@@ -62,6 +63,8 @@
+   @State backgroundImageUrl: string = '';
+   @State showAboutDialog: boolean = false;
+   @State isLandscape: boolean = false;  // 横屏检测
++  @State private qrMenuOpen: boolean = false;
++  @State private localDevices: boolean = false;
+   @State screenWidth: number = 0;       // 屏幕宽度
+   @State canScanQrCode: boolean = true; // 当前设备是否支持系统扫码
+   @StorageProp('topSafeHeight') topSafeHeight: number = 56;  // 动态状态栏安全区高度
+@@ -504,28 +507,53 @@
+         PcListTitleBar({
+           config: {
+             onlineCount: this.viewModel.onlineCount,
+-            totalCount: this.viewModel.computerCount,
++            totalCount: this.localDevices ? this.viewModel.computerCount : 0,
+             showScanImport: this.canScanQrCode,
+             onAboutClick: () => { this.showAboutDialog = true; },
+-            onScanImport: () => { this.scanAndImportKeys(); },
++            onScanImport: () => { this.localDevices = false; this.qrMenuOpen = !this.qrMenuOpen; },
+             onSettingsClick: () => { AppNav.push('SettingsPageV2'); }
+           } as TitleBarConfig
+         })
+ 
+-        PhoneAccountPanel()
+-
+-        // 电脑列表或空状态
+-        if (this.isInitializing) {
+-          this.LoadingState()
+-        } else if (this.viewModel.computers.length === 0) {
+-          this.EmptyState()
+-        } else {
+-          this.ComputerList()
+-        }
+-
+-        // 底部操作栏 (有电脑时显示，空状态由 EmptyState 自带按钮)
+-        if (!this.isInitializing && this.viewModel.computers.length > 0) {
+-          this.BottomBar()
++        PhoneAccountPanel({
++          qrMenuOpen: $qrMenuOpen,
++          screenWidth: this.screenWidth,
++          scanSupported: this.canScanQrCode,
++          scanOther: () => { this.scanAndImportKeys(true); },
++          openPeer: (peer: PhonePeer): boolean => {
++            if (!peer.online || !peer.address || !this.actions) return false;
++            const paired = this.viewModel.computers.filter(c =>
++              c.address === peer.address && c.isPaired && c.isOnline && !!c.serverCert);
++            if (paired.length !== 1) return false;
++            this.actions.handleComputerTap(paired[0]);
++            return true;
++          }
++        })
++        .layoutWeight(this.localDevices ? 0 : 1)
++        .visibility(this.localDevices ? Visibility.None : Visibility.Visible)
++
++        if (this.localDevices) {
++          Column() {
++            if (this.isInitializing) {
++              this.LoadingState()
++            } else if (this.viewModel.computers.length === 0) {
++              this.EmptyState()
++            } else {
++              this.ComputerList()
++            }
++          }.layoutWeight(1).width('100%')
++          if (!this.isInitializing && this.viewModel.computers.length > 0) { this.BottomBar() }
++        }
++        if (!this.qrMenuOpen) {
++          Row({ space: 14 }) {
++            Button(this.localDevices ? '返回账号设备' : '局域网设备')
++              .buttonStyle(ButtonStyleMode.TEXTUAL)
++              .onClick(() => { this.localDevices = !this.localDevices; })
++            if (this.localDevices && this.canScanQrCode) {
++              Button('扫码配对或导入').buttonStyle(ButtonStyleMode.TEXTUAL)
++                .onClick(() => { this.scanAndImportKeys(); })
++            }
++          }.width('100%').justifyContent(FlexAlign.Center)
+         }
+       }
+       .width('100%')
+@@ -563,6 +591,8 @@
+     .onHidden(() => this.onPageHide())
+     .onBackPressed(() => {
+       // 根页面：返回键退到后台（router 时代首页按返回的系统默认行为，进程保活可秒恢复）
++      if (this.qrMenuOpen) { this.qrMenuOpen = false; return true; }
++      if (this.localDevices) { this.localDevices = false; return true; }
+       if (AppNav.stack.size() <= 1) {
+         this.moveSelfToBackground();
+         return true;
+@@ -866,7 +896,7 @@
+   }
+ 
+   /** 扫码：自动识别配对 URL 或按键配置 */
+-  private async scanAndImportKeys(): Promise<void> {
++  private async scanAndImportKeys(loginOnly: boolean = false): Promise<void> {
+     if (!QrShareService.isScanQrCodeSupported()) {
+       ToastQueue.show({
+         message: QrShareService.getScanUnsupportedMessage() + '，请使用刷新或手动添加',
+@@ -906,6 +936,10 @@
+         },
+         cancelButton: { text: '取消', onClick: () => {} }
+       });
++      return;
++    }
++    if (loginOnly) {
++      ToastQueue.show({ message: '请扫描另一台设备显示的登录二维码' });
+       return;
+     }
+     if (trimmed.startsWith('moonlight://pair')) {

@@ -1,0 +1,146 @@
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -214,4 +214,10 @@
+     memcpy(&riKeyId, streamConfig->remoteInputAesIv, sizeof(riKeyId));
+     riKeyId = qFromBigEndian(riKeyId);
++    const bool viewOnly = qgetenv("DIRECTDESK_VIEW_ONLY") == "1";
++    if (viewOnly) {
++        const auto capability = openConnectionToString(m_BaseUrlHttps, "directdesk-view-only", nullptr, REQUEST_TIMEOUT_MS);
++        if (capability != QStringLiteral("DirectDesk/ViewOnly/1"))
++            throw GfeHttpResponseException(412, tr("Update DirectDesk on the remote computer to use view-only mode."));
++    }
+ 
+     QString response =
+@@ -226,5 +232,6 @@
+                                    // on GFE 3.20.3. We don't need this hack for Sunshine.
+                                    QString::number((streamConfig->fps > 60 && isGfe) ? 0 : streamConfig->fps)+
+-                                   "&additionalStates=1&sops="+QString::number(sops ? 1 : 0)+
++                                   "&additionalStates=1&sops="+QString::number(sops && !viewOnly ? 1 : 0)+
++                                   (viewOnly ? "&directdeskViewOnly=1" : "")+
+                                    "&rikey="+QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex()+
+                                    "&rikeyid="+QString::number(riKeyId)+
+@@ -248,4 +255,8 @@
+     verifyResponseStatus(response);
+ 
++    // Never open an interactive stream if the paired host ignored viewing mode.
++    if (viewOnly && getXmlString(response, "DirectDeskViewOnly") != QStringLiteral("1")) {
++        throw GfeHttpResponseException(412, tr("Update DirectDesk on the remote computer to use view-only mode."));
++    }
+     rtspSessionUrl = getXmlString(response, "sessionUrl0");
+ }
+@@ -254,4 +265,5 @@
+ NvHTTP::quitApp()
+ {
++    if (qgetenv("DIRECTDESK_VIEW_ONLY") == "1") return;
+     QString response =
+             openConnectionToString(m_BaseUrlHttps,
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1378,4 +1378,5 @@
+         // Only quit the running app if our session terminated gracefully
+         bool shouldQuit =
++                qgetenv("DIRECTDESK_VIEW_ONLY") != "1" &&
+                 !m_Session->m_UnexpectedTermination &&
+                 m_Session->m_Preferences->quitAppAfter;
+@@ -1898,4 +1899,5 @@
+ void Session::exec()
+ {
++    const bool viewOnly = qgetenv("DIRECTDESK_VIEW_ONLY") == "1";
+     // If the connection failed, clean up and abort the connection.
+     if (!m_AsyncConnectionSuccess) {
+@@ -2218,5 +2220,5 @@
+                     m_AudioMuted = true;
+                 }
+-                m_InputHandler->notifyFocusLost();
++                if (!viewOnly) m_InputHandler->notifyFocusLost();
+                 break;
+             case SDL_WINDOWEVENT_FOCUS_GAINED:
+@@ -2224,8 +2226,8 @@
+                     m_AudioMuted = false;
+                 }
+-                m_InputHandler->notifyFocusGained();
++                if (!viewOnly) m_InputHandler->notifyFocusGained();
+                 break;
+             case SDL_WINDOWEVENT_LEAVE:
+-                m_InputHandler->notifyMouseLeave();
++                if (!viewOnly) m_InputHandler->notifyMouseLeave();
+                 break;
+             }
+@@ -2235,5 +2237,5 @@
+             // Capture the mouse on SDL_WINDOWEVENT_ENTER if needed
+             if (needsFirstEnterCapture && event.window.event == SDL_WINDOWEVENT_ENTER) {
+-                m_InputHandler->setCaptureActive(true);
++                if (!viewOnly) m_InputHandler->setCaptureActive(true);
+                 needsFirstEnterCapture = false;
+             }
+@@ -2397,5 +2399,5 @@
+                 // is set up, this ensures the window re-creation is already done.
+                 if (needsPostDecoderCreationCapture) {
+-                    m_InputHandler->setCaptureActive(true);
++                    if (!viewOnly) m_InputHandler->setCaptureActive(true);
+                     needsPostDecoderCreationCapture = false;
+                 }
+@@ -2418,51 +2420,51 @@
+         case SDL_KEYDOWN:
+             presence.runCallbacks();
+-            m_InputHandler->handleKeyEvent(&event.key);
++            if (!viewOnly) m_InputHandler->handleKeyEvent(&event.key);
+             break;
+         case SDL_MOUSEBUTTONDOWN:
+         case SDL_MOUSEBUTTONUP:
+             presence.runCallbacks();
+-            m_InputHandler->handleMouseButtonEvent(&event.button);
++            if (!viewOnly) m_InputHandler->handleMouseButtonEvent(&event.button);
+             break;
+         case SDL_MOUSEMOTION:
+-            m_InputHandler->handleMouseMotionEvent(&event.motion);
++            if (!viewOnly) m_InputHandler->handleMouseMotionEvent(&event.motion);
+             break;
+         case SDL_MOUSEWHEEL:
+-            m_InputHandler->handleMouseWheelEvent(&event.wheel);
++            if (!viewOnly) m_InputHandler->handleMouseWheelEvent(&event.wheel);
+             break;
+         case SDL_CONTROLLERAXISMOTION:
+-            m_InputHandler->handleControllerAxisEvent(&event.caxis);
++            if (!viewOnly) m_InputHandler->handleControllerAxisEvent(&event.caxis);
+             break;
+         case SDL_CONTROLLERBUTTONDOWN:
+         case SDL_CONTROLLERBUTTONUP:
+             presence.runCallbacks();
+-            m_InputHandler->handleControllerButtonEvent(&event.cbutton);
++            if (!viewOnly) m_InputHandler->handleControllerButtonEvent(&event.cbutton);
+             break;
+ #if SDL_VERSION_ATLEAST(2, 0, 14)
+         case SDL_CONTROLLERSENSORUPDATE:
+-            m_InputHandler->handleControllerSensorEvent(&event.csensor);
++            if (!viewOnly) m_InputHandler->handleControllerSensorEvent(&event.csensor);
+             break;
+         case SDL_CONTROLLERTOUCHPADDOWN:
+         case SDL_CONTROLLERTOUCHPADUP:
+         case SDL_CONTROLLERTOUCHPADMOTION:
+-            m_InputHandler->handleControllerTouchpadEvent(&event.ctouchpad);
++            if (!viewOnly) m_InputHandler->handleControllerTouchpadEvent(&event.ctouchpad);
+             break;
+ #endif
+ #if SDL_VERSION_ATLEAST(2, 24, 0)
+         case SDL_JOYBATTERYUPDATED:
+-            m_InputHandler->handleJoystickBatteryEvent(&event.jbattery);
++            if (!viewOnly) m_InputHandler->handleJoystickBatteryEvent(&event.jbattery);
+             break;
+ #endif
+         case SDL_CONTROLLERDEVICEADDED:
+         case SDL_CONTROLLERDEVICEREMOVED:
+-            m_InputHandler->handleControllerDeviceEvent(&event.cdevice);
++            if (!viewOnly) m_InputHandler->handleControllerDeviceEvent(&event.cdevice);
+             break;
+         case SDL_JOYDEVICEADDED:
+-            m_InputHandler->handleJoystickArrivalEvent(&event.jdevice);
++            if (!viewOnly) m_InputHandler->handleJoystickArrivalEvent(&event.jdevice);
+             break;
+         case SDL_FINGERDOWN:
+         case SDL_FINGERMOTION:
+         case SDL_FINGERUP:
+-            m_InputHandler->handleTouchFingerEvent(&event.tfinger);
++            if (!viewOnly) m_InputHandler->handleTouchFingerEvent(&event.tfinger);
+             break;
+         case SDL_DISPLAYEVENT:

@@ -1,0 +1,255 @@
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -42,6 +42,7 @@
+ #include <QScreen>
+ #ifdef Q_OS_WIN32
+ #include <SDL_syswm.h>
++#include "deskstatsfooter.h"
+ #include <QElapsedTimer>
+ #endif
+ 
+@@ -2052,20 +2053,20 @@
+     // Start rich presence to indicate we're in game
+     RichPresenceManager presence(*m_Preferences, m_App.name);
+ 
+-    // Toggle the stats overlay if requested by the user
+-    m_OverlayManager.setOverlayState(Overlay::OverlayDebug, m_Preferences->showPerformanceOverlay);
+-
+     // Switch to async logging mode when we enter the SDL loop
+     StreamUtils::enterAsyncLoggingMode();
+ 
++    bool useEngineStats = m_Preferences->showPerformanceOverlay;
+ #ifdef Q_OS_WIN32
+     HWND deskWindow = nullptr;
++    DeskStatsFooter footer;
+     Uint32 deskPoll = 0;
+     if (qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1) {
+         SDL_SysWMinfo info {};
+         SDL_VERSION(&info.version);
+         if (SDL_GetWindowWMInfo(m_Window, &info)) {
+             deskWindow = info.info.win.window;
++            if (footer.attach(deskWindow, useEngineStats)) useEngineStats = false;
+             for (int i = 0; i < m_DeskOutputs.size(); ++i) {
+                 const auto name = QStringLiteral("DirectDesk.Output.%1").arg(i + 1).toStdWString();
+                 SetPropW(deskWindow, name.c_str(), reinterpret_cast<HANDLE>(quintptr(m_DeskOutputs[i] + 1)));
+@@ -2074,6 +2075,7 @@
+         }
+     }
+ #endif
++    m_OverlayManager.setOverlayState(Overlay::OverlayDebug, useEngineStats);
+     // Hijack this thread to be the SDL main thread. We have to do this
+     // because we want to suspend all Qt processing until the stream is over.
+     SDL_Event event;
+@@ -2083,22 +2085,31 @@
+         if (deskWindow && deskNow - deskPoll >= 150) {
+             deskPoll = deskNow;
+             const auto action = reinterpret_cast<quintptr>(RemovePropW(deskWindow, L"DirectDesk.Action"));
+-            if (action == 100) {
++            if (footer.attached()) footer.readSizeRequest();
++            if (action == 100 && footer.attached()) {
++                footer.toggle();
++            } else if (action == 100 || (action == 101 && footer.attached())) {
+                 m_OverlayManager.setOverlayState(Overlay::OverlayDebug, !m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug));
+             } else if (action > 0 && action <= static_cast<quintptr>(m_DeskOutputs.size())) {
+                 switchDeskOutput(static_cast<int>(action - 1));
+             }
+             SetPropW(deskWindow, L"DirectDesk.Stats", reinterpret_cast<HANDLE>(
+-                quintptr(m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug) ? 2 : 1)));
++                quintptr((footer.attached() ? footer.visible() : m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug)) ? 2 : 1)));
+             SetPropW(deskWindow, L"DirectDesk.FrameSize", reinterpret_cast<HANDLE>(quintptr(m_DeskSize.loadRelaxed())));
+             SetPropW(deskWindow, L"DirectDesk.Fps10", reinterpret_cast<HANDLE>(quintptr(m_DeskFps.loadRelaxed() + 1)));
+             SetPropW(deskWindow, L"DirectDesk.Color", reinterpret_cast<HANDLE>(quintptr(m_DeskColor.loadRelaxed())));
+             SetPropW(deskWindow, L"DirectDesk.Mbps10", reinterpret_cast<HANDLE>(quintptr(m_DeskRate.loadRelaxed() + 1)));
+             uint32_t rtt, variance;
+-            if (LiGetEstimatedRttInfo(&rtt, &variance)) {
++            const bool hasRtt = LiGetEstimatedRttInfo(&rtt, &variance);
++            if (hasRtt) {
+                 SetPropW(deskWindow, L"DirectDesk.Rtt", reinterpret_cast<HANDLE>(quintptr(qMin(rtt, 60000u) + 1)));
+             } else {
+                 RemovePropW(deskWindow, L"DirectDesk.Rtt");
++            }
++            if (footer.attached()) {
++                const uint32_t frame = static_cast<uint32_t>(m_DeskSize.loadRelaxed());
++                footer.updateText(hasRtt ? int(qMin(rtt, 60000u)) : -1, m_DeskFps.loadRelaxed(),
++                                  int(frame >> 16), int(frame & 65535));
+             }
+         }
+ #endif
+--- /dev/null
++++ b/app/streaming/deskstatsfooter.h
+@@ -0,0 +1,175 @@
++#pragma once
++
++#include <windows.h>
++#include <windowsx.h>
++#include <commctrl.h>
++#include <QFileInfo>
++#include <QSettings>
++#include <QString>
++#include <memory>
++
++#ifdef _MSC_VER
++#pragma comment(lib, "comctl32.lib")
++#pragma comment(lib, "gdi32.lib")
++#endif
++
++// The footer is part of the viewer's native frame. SDL gets the smaller
++// client rectangle for both the video viewport and absolute input mapping.
++class DeskStatsFooter
++{
++public:
++    bool attach(HWND window, bool visible) {
++        if (!SetWindowSubclass(window, frameProc, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
++        m_window = window;
++        const QString path = qEnvironmentVariable("DIRECTDESK_VIEWER_SETTINGS");
++        if (QFileInfo(path).isAbsolute()) {
++            m_settings.reset(new QSettings(path, QSettings::IniFormat));
++            const int stored = m_settings->value(QStringLiteral("stats/fontHeight"), 15).toInt();
++            if (validSize(stored)) m_size = stored;
++        }
++        m_visible = visible;
++        publishSize();
++        updateFrame();
++        return true;
++    }
++
++    ~DeskStatsFooter() {
++        if (m_window) {
++            HWND window = m_window;
++            RemoveWindowSubclass(window, frameProc, 1);
++            RemovePropW(window, L"DirectDesk.StatsSize");
++            RemovePropW(window, L"DirectDesk.StatsHeight");
++            RemovePropW(window, L"DirectDesk.StatsSaveFailed");
++            RemovePropW(window, L"DirectDesk.NewStatsSize");
++            SetWindowPos(window, nullptr, 0, 0, 0, 0, frameFlags);
++        }
++        if (m_font) DeleteObject(m_font);
++    }
++
++    bool attached() const { return m_window != nullptr; }
++    bool visible() const { return m_visible; }
++
++    void toggle() {
++        m_visible = !m_visible;
++        updateFrame();
++    }
++
++    void readSizeRequest() {
++        const int size = static_cast<int>(reinterpret_cast<quintptr>(RemovePropW(m_window, L"DirectDesk.NewStatsSize")));
++        if (!validSize(size)) return;
++        if (m_settings) {
++            m_settings->setValue(QStringLiteral("stats/fontHeight"), size);
++            m_settings->sync();
++            if (m_settings->status() != QSettings::NoError)
++                SetPropW(m_window, L"DirectDesk.StatsSaveFailed", reinterpret_cast<HANDLE>(1));
++            else RemovePropW(m_window, L"DirectDesk.StatsSaveFailed");
++        }
++        if (m_size != size) {
++            m_size = size;
++            publishSize();
++            updateFrame();
++        }
++    }
++
++    void updateText(int rtt, int fps10, int width, int height) {
++        QString text = rtt >= 0 ? QString::number(rtt) + QStringLiteral(" ms") : QStringLiteral("— ms");
++        text += fps10 >= 0 && width > 0 ? QStringLiteral("   ·   %1 FPS").arg(fps10 / 10.0, 0, 'f', 1)
++                                         : QStringLiteral("   ·   — FPS");
++        if (width > 0 && height > 0) text += QStringLiteral("   ·   %1×%2").arg(width).arg(height);
++        if (text != m_text) {
++            m_text = text;
++            if (m_visible) paint();
++        }
++    }
++
++private:
++    static constexpr UINT frameFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
++    static bool validSize(int size) { return size == 12 || size == 15 || size == 18 || size == 22; }
++    UINT dpi() const { const UINT value = GetDpiForWindow(m_window); return value ? value : 96; }
++    int scaled(int value) const { return MulDiv(value, dpi(), 96); }
++
++    void publishSize() {
++        SetPropW(m_window, L"DirectDesk.StatsSize", reinterpret_cast<HANDLE>(quintptr(m_size)));
++    }
++
++    void updateFrame() {
++        SetWindowPos(m_window, nullptr, 0, 0, 0, 0, frameFlags);
++        RedrawWindow(m_window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
++        if (m_visible) paint();
++    }
++
++    RECT stripInScreen() const {
++        RECT client{};
++        GetClientRect(m_window, &client);
++        POINT corner{0, client.bottom};
++        ClientToScreen(m_window, &corner);
++        return {corner.x, corner.y, corner.x + client.right, corner.y + m_reserved};
++    }
++
++    void paint() {
++        if (!m_window || !m_visible || !m_reserved || IsIconic(m_window)) return;
++        RECT frame{}, strip = stripInScreen();
++        GetWindowRect(m_window, &frame);
++        OffsetRect(&strip, -frame.left, -frame.top);
++        HDC dc = GetWindowDC(m_window);
++        if (!dc) return;
++        const int saved = SaveDC(dc);
++        IntersectClipRect(dc, strip.left, strip.top, strip.right, strip.bottom);
++        SetDCBrushColor(dc, RGB(24, 29, 35));
++        FillRect(dc, &strip, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
++        const int pixels = scaled(m_size);
++        if (pixels != m_fontPixels || !m_font) {
++            HFONT candidate = CreateFontW(pixels, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
++                                         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
++            if (candidate) {
++                if (m_font) DeleteObject(m_font);
++                m_font = candidate;
++                m_fontPixels = pixels;
++            }
++        }
++        SelectObject(dc, m_font ? static_cast<HGDIOBJ>(m_font) : GetStockObject(DEFAULT_GUI_FONT));
++        SetBkMode(dc, TRANSPARENT);
++        SetTextColor(dc, RGB(203, 211, 219));
++        strip.left += scaled(4);
++        strip.right -= scaled(8);
++        DrawTextW(dc, reinterpret_cast<LPCWSTR>(m_text.utf16()), m_text.size(), &strip,
++                  DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
++        RestoreDC(dc, saved);
++        ReleaseDC(m_window, dc);
++    }
++
++    static LRESULT CALLBACK frameProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
++                                      UINT_PTR id, DWORD_PTR reference) {
++        auto* self = reinterpret_cast<DeskStatsFooter*>(reference);
++        if (message == WM_NCDESTROY) {
++            self->m_window = nullptr;
++            RemoveWindowSubclass(window, frameProc, id);
++        }
++        if (message == WM_NCCALCSIZE) {
++            const LRESULT result = DefSubclassProc(window, message, wParam, lParam);
++            RECT* client = wParam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
++                                  : reinterpret_cast<RECT*>(lParam);
++            const int height = qMax(0, int(client->bottom - client->top));
++            self->m_reserved = self->m_visible ? qMin(self->scaled(self->m_size + 4), height / 3) : 0;
++            client->bottom -= self->m_reserved;
++            SetPropW(window, L"DirectDesk.StatsHeight", reinterpret_cast<HANDLE>(quintptr(self->m_reserved)));
++            return result;
++        }
++        if (message == WM_NCHITTEST && self->m_visible && self->m_reserved) {
++            const RECT strip = self->stripInScreen();
++            const POINT cursor{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
++            if (PtInRect(&strip, cursor)) return HTTRANSPARENT;
++        }
++        const LRESULT result = DefSubclassProc(window, message, wParam, lParam);
++        if (message == WM_NCPAINT || message == WM_NCACTIVATE) self->paint();
++        return result;
++    }
++
++    HWND m_window = nullptr;
++    HFONT m_font = nullptr;
++    int m_size = 15, m_fontPixels = 0, m_reserved = 0;
++    bool m_visible = false;
++    QString m_text;
++    std::unique_ptr<QSettings> m_settings;
++};

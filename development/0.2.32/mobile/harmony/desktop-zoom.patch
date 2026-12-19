@@ -1,0 +1,282 @@
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -312,6 +312,8 @@
+   private gamepadManager: GamepadManager = GamepadManager.getInstance();
+   private customKeyManager: CustomKeyManager | null = null;
+   private panZoomHandler: PanZoomHandler = new PanZoomHandler();
++  private desktopZoomGesture: boolean = false;
++  private desktopViewportChanged: boolean = false;
+   private threeFingerImeGestureHandler: ThreeFingerImeGestureHandler = new ThreeFingerImeGestureHandler();
+   private controllerTypes: Map<number, number> = new Map();  // slot → MoonlightControllerType
+   private aiKeyService: AiKeyService | null = null;
+@@ -402,6 +404,7 @@
+         if (action === BUTTON_ACTION_PRESS) this.positionDesktopPointer();
+         return true;
+       };
++      this.touchInputHandler.desktopMousePoint = (touch: TouchObject): PointXY => this.desktopMousePoint(touch);
+       this.touchInputHandler.showDesktopPosition = (x: number, y: number): void => {
+         if (this.desktopMode()) { this.pointerX = x; this.pointerY = y; this.pointerVisible = true; }
+       };
+@@ -567,7 +570,7 @@
+       this.videoTranslateX = state.translateX;
+       this.videoTranslateY = state.translateY;
+       // 缩放状态下设置坐标逆变换，确保触摸坐标映射到正确的游戏画面位置
+-      if (this.panZoomHandler.isZoomed()) {
++      if (!this.desktopInput && this.panZoomHandler.isZoomed()) {
+         this.touchInputHandler.setCoordinateTransform((x: number, y: number): PointXY => {
+           return this.panZoomHandler.inverseTransform(x, y);
+         });
+@@ -1549,10 +1552,7 @@
+       return;
+     }
+ 
+-    if (this.desktopMode() && this.videoViewportWidthVp > 0) {
+-      this.releaseDockKeys();
+-      this.touchInputHandler.cancelActiveInput();
+-    }
++    if (this.desktopInput && this.videoViewportWidthVp > 0) this.resetDesktopViewport();
+     this.videoViewportWidthVp = width;
+     this.videoViewportHeightVp = height;
+     await this.recalculateXComponentSize();
+@@ -2669,11 +2669,63 @@
+   private handleTouchAfterSystemGesture(event: TouchEvent,
+     coordinateSpace?: TouchEventCoordinateSpace): void {
+     if (event.source === SourceType.Mouse) return;
++    if (this.desktopInput && this.viewModel.isConnected && this.handleDesktopZoom(event)) return;
+     if (this.isTouchOverrideEnabled) {
+       this.panZoomHandler.handleTouchEvent(event);
+       return;
+     }
+     this.handleTouch(event, coordinateSpace);
++  }
++
++  private resetDesktopViewport(): void {
++    this.releaseDockKeys();
++    this.touchInputHandler.cancelDesktopGesture();
++    this.panZoomHandler.reset();
++    this.desktopZoomGesture = false;
++    this.desktopViewportChanged = true;
++  }
++
++  private desktopMousePoint(touch: TouchObject): PointXY {
++    if (!this.desktopInput || !this.panZoomHandler.isZoomed()) return { x: touch.x, y: touch.y };
++    const point = this.panZoomHandler.inverseTransform(touch.windowX - this.containerGlobalLeftVp,
++      touch.windowY - this.containerGlobalTopVp);
++    return {
++      x: point.x - (this.xComponentGlobalLeftVp - this.containerGlobalLeftVp + this.xComponentOffsetX),
++      y: point.y - (this.xComponentGlobalTopVp - this.containerGlobalTopVp + this.xComponentOffsetY)
++    };
++  }
++
++  private handleDesktopZoom(event: TouchEvent): boolean {
++    if (this.desktopViewportChanged) {
++      if (event.type !== TouchType.Down || event.touches.length !== 1) return true;
++      this.desktopViewportChanged = false;
++    }
++    if (this.desktopZoomGesture && event.type === TouchType.Down && event.touches.length === 1) {
++      this.desktopZoomGesture = false;
++      this.panZoomHandler.cancelActiveGesture();
++    }
++    if (!this.desktopZoomGesture && (event.type === TouchType.Down || event.type === TouchType.Move) &&
++      event.touches.length >= 2) {
++      // A one-finger remote drag may already have started before the second touch.
++      this.touchInputHandler.cancelDesktopGesture();
++      this.panZoomHandler.cancelActiveGesture();
++      this.desktopZoomGesture = true;
++    }
++    if (!this.desktopZoomGesture) return false;
++    this.panZoomHandler.handleTouchEvent(event, {
++      x: this.containerGlobalLeftVp,
++      y: this.containerGlobalTopVp,
++      videoLeft: this.xComponentGlobalLeftVp - this.containerGlobalLeftVp + this.xComponentOffsetX,
++      videoTop: this.xComponentGlobalTopVp - this.containerGlobalTopVp + this.xComponentOffsetY,
++      videoWidth: this.getXComponentWidthVp(),
++      videoHeight: this.getXComponentHeightVp()
++    });
++    if (event.type === TouchType.Cancel || (event.type === TouchType.Up &&
++      !event.touches.some(touch => !event.changedTouches.some(changed => changed.id === touch.id)))) {
++      this.panZoomHandler.cancelActiveGesture();
++      this.desktopZoomGesture = false;
++    }
++    return true;
+   }
+ 
+   private getDs5TouchCoordinateSpace(): TouchEventCoordinateSpace | undefined {
+--- a/entry/src/main/ets/service/input/PanZoomHandler.ets
++++ b/entry/src/main/ets/service/input/PanZoomHandler.ets
+@@ -38,6 +38,13 @@
+   translateY: number;
+ }
+ 
++interface DesktopZoomViewport extends PointXY {
++  videoLeft: number;
++  videoTop: number;
++  videoWidth: number;
++  videoHeight: number;
++}
++
+ export class PanZoomHandler {
+   private static readonly MAX_SCALE: number = 10.0;
+   private static readonly MIN_SCALE: number = 1.0;
+@@ -132,7 +139,7 @@
+    * 处理触摸事件
+    * @returns true 表示事件已被消费
+    */
+-  handleTouchEvent(event: TouchEvent): boolean {
++  handleTouchEvent(event: TouchEvent, viewportOrigin?: DesktopZoomViewport): boolean {
+     const touches = event.touches;
+     const changedTouches = event.changedTouches;
+ 
+@@ -151,8 +158,15 @@
+ 
+     // 双指手势
+     if (touches.length === 2) {
+-      const p1: PointXY = { x: touches[0].x, y: touches[0].y };
+-      const p2: PointXY = { x: touches[1].x, y: touches[1].y };
++      // Window coordinates stay fixed as the video stack itself scales and moves.
++      const p1: PointXY = {
++        x: viewportOrigin ? touches[0].windowX - viewportOrigin.x : touches[0].x,
++        y: viewportOrigin ? touches[0].windowY - viewportOrigin.y : touches[0].y
++      };
++      const p2: PointXY = {
++        x: viewportOrigin ? touches[1].windowX - viewportOrigin.x : touches[1].x,
++        y: viewportOrigin ? touches[1].windowY - viewportOrigin.y : touches[1].y
++      };
+       const currentDistance = this.distance(p1.x, p1.y, p2.x, p2.y);
+       const focusX = (p1.x + p2.x) / 2;
+       const focusY = (p1.y + p2.y) / 2;
+@@ -174,29 +188,27 @@
+         let newScale = this.initialScaleFactor * scaleRatio;
+         newScale = Math.max(PanZoomHandler.MIN_SCALE, Math.min(newScale, PanZoomHandler.MAX_SCALE));
+ 
+-        // 以双指焦点为中心进行缩放（对齐 Android PanZoomHandler.onScale）
+-        // 焦点在变换后的坐标系中保持不变
+-        const oldScale = this.scaleFactor;
+-        if (oldScale > 0) {
+-          const dPivotX = (this.translateX - focusX) / oldScale * newScale;
+-          const dPivotY = (this.translateY - focusY) / oldScale * newScale;
+-          this.translateX = focusX + dPivotX;
+-          this.translateY = focusY + dPivotY;
+-        }
+-
+-        // 叠加双指平移
+-        const panDeltaX = focusX - this.lastPanX;
+-        const panDeltaY = focusY - this.lastPanY;
+-        this.translateX += panDeltaX;
+-        this.translateY += panDeltaY;
++        // Keep the same content point under the midpoint while it moves.
++        const ratio = newScale / this.scaleFactor;
++        this.translateX = focusX + (this.translateX - this.lastPanX) * ratio;
++        this.translateY = focusY + (this.translateY - this.lastPanY) * ratio;
+ 
+         this.scaleFactor = newScale;
+         this.lastPanX = focusX;
+         this.lastPanY = focusY;
+ 
+-        this.constrainToBounds();
++        if (viewportOrigin && viewportOrigin.videoWidth > 0 && viewportOrigin.videoHeight > 0) {
++          this.translateX = this.keepVideoInView(this.translateX, viewportOrigin.videoLeft,
++            viewportOrigin.videoWidth, this.parentWidth);
++          this.translateY = this.keepVideoInView(this.translateY, viewportOrigin.videoTop,
++            viewportOrigin.videoHeight, this.parentHeight);
++        } else {
++          this.constrainToBounds();
++        }
+         this.notifyStateChanged();
+       }
++    } else if (viewportOrigin) {
++      this.initialPinchDistance = 0;
+     } else if (touches.length === 1 && this.isZoomed()) {
+       // 单指平移（仅在已缩放时）
+       const touch = touches[0];
+@@ -246,6 +258,14 @@
+    *
+    * 对齐 Android PanZoomHandler.constrainToBounds()
+    */
++  private keepVideoInView(translation: number, origin: number, size: number, viewport: number): number {
++    if (this.scaleFactor === 1 || viewport <= 0) return 0;
++    const left = origin * this.scaleFactor;
++    const scaledSize = size * this.scaleFactor;
++    if (scaledSize <= viewport) return (viewport - scaledSize) / 2 - left;
++    return Math.max(viewport - left - scaledSize, Math.min(translation, -left));
++  }
++
+   private constrainToBounds(): void {
+     if (this.parentWidth <= 0 || this.parentHeight <= 0) return;
+ 
+--- a/entry/src/main/ets/service/input/TouchInputHandler.ets
++++ b/entry/src/main/ets/service/input/TouchInputHandler.ets
+@@ -174,6 +174,7 @@
+   private trackpad: TrackpadGestureHandler;
+   moveDesktopPointer: (dx: number, dy: number) => boolean = () => false;
+   beforeDesktopButton: (key: number, action: number) => boolean = () => true;
++  desktopMousePoint: (touch: TouchObject) => PointXY = (touch: TouchObject): PointXY => ({ x: touch.x, y: touch.y });
+   showDesktopPosition: (x: number, y: number) => void = () => {};
+   /** 屏幕映射 DualSense 触控板（与普通鼠标触控板完全独立） */
+   private ds5Touchpad: Ds5TouchpadGestureHandler = new Ds5TouchpadGestureHandler();
+@@ -427,6 +428,11 @@
+    * 用于本地系统手势（如三指唤出 IME）接管输入前，防止远端保留
+    * 已按下的触摸点、鼠标左键/右键或触控板拖拽状态。
+    */
++  cancelDesktopGesture(): void {
++    this.cancelActiveInput();
++    this.mouseLastUpTime = 0;
++  }
++
+   cancelActiveInput(): void {
+     this.trackpad.dispose();
+     this.resetMouseState(true);
+@@ -994,9 +1000,8 @@
+ 
+     if (this.mousePrimaryFingerId !== -1 && !activeIds.has(this.mousePrimaryFingerId)) {
+       const final = event.changedTouches.find((t: TouchObject) => t.id === this.mousePrimaryFingerId);
+-      const x = final ? final.x : this.mouseLastX;
+-      const y = final ? final.y : this.mouseLastY;
+-      this.onMousePrimaryRelease(x, y);
++      const point: PointXY = final ? this.desktopMousePoint(final) : { x: this.mouseLastX, y: this.mouseLastY };
++      this.onMousePrimaryRelease(point.x, point.y);
+     }
+ 
+     if (this.mouseSecondFingerId !== -1 && !activeIds.has(this.mouseSecondFingerId)) {
+@@ -1006,8 +1011,9 @@
+ 
+   private onMousePrimaryDown(touch: TouchObject): void {
+     this.mousePrimaryFingerId = touch.id;
+-    this.mouseDownX = this.mouseLastX = touch.x;
+-    this.mouseDownY = this.mouseLastY = touch.y;
++    const point = this.desktopMousePoint(touch);
++    this.mouseDownX = this.mouseLastX = point.x;
++    this.mouseDownY = this.mouseLastY = point.y;
+     this.mouseDownTime = Date.now();
+     this.mouseCancelled = false;
+     this.mouseConfirmedTap = false;
+@@ -1024,22 +1030,23 @@
+   }
+ 
+   private onMousePrimaryMove(touch: TouchObject): void {
++    const point = this.desktopMousePoint(touch);
+     // 移动过远 → 取消长按
+     if (this.mouseDistanceExceeds(
+-      touch.x - this.mouseDownX, touch.y - this.mouseDownY,
++      point.x - this.mouseDownX, point.y - this.mouseDownY,
+       TouchInputHandler.MOUSE_LONG_PRESS_DISTANCE)) {
+       this.cancelMouseLongPressTimer();
+     }
+     // 死区外 → 确认点击并更新绝对位置
+     if (this.mouseConfirmedTap
+         || this.mouseDistanceExceeds(
+-          touch.x - this.mouseDownX, touch.y - this.mouseDownY,
++          point.x - this.mouseDownX, point.y - this.mouseDownY,
+           TouchInputHandler.MOUSE_DEADZONE_DISTANCE)) {
+       this.mouseTapConfirmed();
+-      this.mouseUpdatePosition(touch.x, touch.y);
+-    }
+-    this.mouseLastX = touch.x;
+-    this.mouseLastY = touch.y;
++      this.mouseUpdatePosition(point.x, point.y);
++    }
++    this.mouseLastX = point.x;
++    this.mouseLastY = point.y;
+   }
+ 
+   private onMouseSecondMove(touch: TouchObject): void {

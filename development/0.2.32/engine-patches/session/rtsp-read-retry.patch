@@ -1,0 +1,57 @@
+--- a/src/RtspConnection.c
++++ b/src/RtspConnection.c
+@@ -569,6 +569,28 @@
+     }
+ 
+     return ret;
++}
++
++// OPTIONS and DESCRIBE are read-only. Keep the paired launch's cipher and let
++// initializeRtspRequest and sealRtspMessage allocate new sequence numbers.
++static bool requestHandshakeInfo(bool (*request)(PRTSP_MESSAGE, int*),
++                                 PRTSP_MESSAGE response, int* error, bool* retried) {
++    bool received = request(response, error);
++#if defined(_WIN32) && !defined(NXDK)
++    if (!received && !*retried && !ConnectionInterrupted && encryptedRtspEnabled && !useEnet &&
++            (*error == WSAECONNRESET || *error == WSAECONNABORTED || *error == WSAETIMEDOUT)) {
++        const char* reporting = getenv("DIRECTDESK_REPORT_RTSP_FAILURE");
++        const char* account = getenv("DIRECTDESK_ACCOUNT_BRIDGE");
++        if (reporting && !strcmp(reporting, "1") && account && !strcmp(account, "1")) {
++            *retried = true;
++            Limelog("DirectDesk retrying an RTSP information request after socket error %d\n", *error);
++            return request(response, error);
++        }
++    }
++#else
++    (void)retried;
++#endif
++    return received;
+ }
+ 
+ // Send RTSP SETUP request
+@@ -943,6 +965,7 @@
+ // Perform RTSP Handshake with the streaming server machine as part of the connection process
+ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
+     int ret;
++    bool retriedInfo = false;
+ 
+     DirectDeskPasteNegotiated = false;
+     LC_ASSERT(RtspPortNumber != 0);
+@@ -1049,7 +1072,7 @@
+         RTSP_MESSAGE response;
+         int error = -1;
+ 
+-        if (!requestOptions(&response, &error)) {
++        if (!requestHandshakeInfo(requestOptions, &response, &error, &retriedInfo)) {
+             Limelog("RTSP OPTIONS request failed: %d\n", error);
+             ret = error;
+             goto Exit;
+@@ -1069,7 +1092,7 @@
+         RTSP_MESSAGE response;
+         int error = -1;
+ 
+-        if (!requestDescribe(&response, &error)) {
++        if (!requestHandshakeInfo(requestDescribe, &response, &error, &retriedInfo)) {
+             Limelog("RTSP DESCRIBE request failed: %d\n", error);
+             ret = error;
+             goto Exit;

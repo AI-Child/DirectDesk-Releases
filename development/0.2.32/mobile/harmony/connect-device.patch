@@ -1,0 +1,29 @@
+--- a/entry/src/main/ets/pages/PcListPageV2.ets
++++ b/entry/src/main/ets/pages/PcListPageV2.ets
+@@ -520,12 +520,20 @@
+           screenWidth: this.screenWidth,
+           scanSupported: this.canScanQrCode,
+           scanOther: () => { this.scanAndImportKeys(true); },
+-          openPeer: (peer: PhonePeer): boolean => {
+-            if (!peer.online || !peer.address || !this.actions) return false;
+-            const paired = this.viewModel.computers.filter(c =>
+-              c.address === peer.address && c.isPaired && c.isOnline && !!c.serverCert);
+-            if (paired.length !== 1) return false;
+-            this.actions.handleComputerTap(paired[0]);
++          openPeer: async (peer: PhonePeer, active: () => boolean): Promise<boolean> => {
++            if (!this.actions || !active()) return false;
++            const known = this.viewModel.computers.filter(c => c.address === peer.address && c.isPaired && !!c.serverCert);
++            if (known.length > 1) return false;
++            if (known.length === 1 && known[0].isOnline) {
++              this.actions.handleComputerTap(known[0]);
++              return true;
++            }
++            const host = await this.computerManager.addComputer(peer.address);
++            if (!active() || (known.length === 1 && host.uuid !== known[0].uuid)) return false;
++            await this.syncViewModelFromManager();
++            const live = this.viewModel.computers.find(c => c.uuid === host.uuid && c.isOnline);
++            if (!active() || !live || (live.isPaired && !live.serverCert)) return false;
++            this.actions.handleComputerTap(live);
+             return true;
+           }
+         })

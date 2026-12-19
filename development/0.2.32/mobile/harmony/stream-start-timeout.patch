@@ -1,0 +1,20 @@
+--- a/entry/src/main/ets/service/streaming/NvHttp.ets
++++ b/entry/src/main/ets/service/streaming/NvHttp.ets
+@@ -1124,7 +1124,7 @@
+     const url = this.buildUrl(await this.getHttpsBaseUrl(), 'launch', query);
+ 
+     // 启动可能需要较长时间，使用客户端证书
+-    const response = await this.doRequest(url, { transferTimeout: 60000, useClientCert: true });
++    const response = await this.doRequest(url, { connectTimeout: 20000, transferTimeout: 60000, useClientCert: true });
+     Logger.info('NvHttp', `NvHttp: launchApp 响应: ${response}`);
+ 
+     // 检查是否成功
+@@ -1150,7 +1150,7 @@
+     Logger.info('NvHttp', `NvHttp: resumeApp URL: ${url}`);
+ 
+     // 使用客户端证书
+-    const response = await this.doRequest(url, { transferTimeout: 60000, useClientCert: true });
++    const response = await this.doRequest(url, { connectTimeout: 20000, transferTimeout: 60000, useClientCert: true });
+ 
+     const resume = XmlUtil.getValue(response, 'resume');
+     if (resume === '0') {

@@ -1,0 +1,17 @@
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1081,7 +1081,12 @@ bool Session::validateLaunch(SDL_Window* testWindow)
+         return false;
+     }
+ 
+-    if (m_Preferences->absoluteMouseMode && !m_App.isAppCollectorGame) {
++    // An explicit DirectDesk Desktop session uses absolute coordinates by
++    // design. The game compatibility tip blocks the QML launch for 3.5 s.
++    const bool accountDesktop = qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" &&
++            m_App.name == QStringLiteral("Desktop");
++    if (!accountDesktop &&
++            m_Preferences->absoluteMouseMode && !m_App.isAppCollectorGame) {
+         emitLaunchWarning(tr("Your selection to enable remote desktop mouse mode may cause problems in games."));
+     }
+ 

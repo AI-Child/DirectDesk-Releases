@@ -1,0 +1,77 @@
+--- a/entry/src/main/ets/viewmodel/PcListActions.ets
++++ b/entry/src/main/ets/viewmodel/PcListActions.ets
+@@ -82,18 +82,20 @@
+   }
+ 
+   /** 快速串流 */
+-  async handleQuickStream(computer: ObservableComputer, desktopOnly: boolean = false): Promise<void> {
++  async handleQuickStream(computer: ObservableComputer, desktopOnly: boolean = false, reportToCaller: boolean = false): Promise<void> {
+     if (!computer.isOnline || !computer.isPaired) {
++      if (reportToCaller) throw new Error('设备未就绪');
+       ToastQueue.show({ message: '设备未就绪' });
+       return;
+     }
+-    if (this.connectingDesktop) return;
++    if (this.connectingDesktop) { if (reportToCaller) throw new Error('正在建立上一条连接。'); return; }
+     this.connectingDesktop = true;
+     try {
+       ToastQueue.show({ message: desktopOnly ? '正在打开远程桌面…' : '正在准备串流…', duration: 1000 });
+       const computerInfo = this.computerManager.getComputer(computer.uuid);
+       if (!computerInfo || computerInfo.pairState !== PairState.PAIRED) {
+-        ToastQueue.show({ message: '设备未配对' });
++        if (reportToCaller) throw new Error('设备未配对');
++      ToastQueue.show({ message: '设备未配对' });
+         return;
+       }
+       const context = UI.get().getHostContext() as common.UIAbilityContext;
+@@ -117,7 +119,8 @@
+         return;
+       }
+       if (apps.length === 0) {
+-        ToastQueue.show({ message: '没有可用的应用' });
++        if (reportToCaller) throw new Error('没有可用的应用');
++      ToastQueue.show({ message: '没有可用的应用' });
+         return;
+       }
+       const firstApp = desktopOnly && desktop ? desktop : apps[0];
+@@ -129,6 +132,7 @@
+         resume: false
+       } as StreamPageParams);
+     } catch (err) {
++      if (reportToCaller) throw new Error((err as Error).message);
+       ToastQueue.show({ message: `启动失败: ${(err as Error).message}` });
+     } finally {
+       this.connectingDesktop = false;
+--- a/entry/src/main/ets/pages/PcListPageV2.ets
++++ b/entry/src/main/ets/pages/PcListPageV2.ets
+@@ -527,7 +527,7 @@
+             const known = this.viewModel.computers.filter(c => c.address === peer.address && c.isPaired && !!c.serverCert);
+             if (known.length > 1) return false;
+             if (known.length === 1 && known[0].isOnline) {
+-              this.actions.handleComputerTap(known[0]);
++              await this.actions.handleQuickStream(known[0], true, true);
+               return true;
+             }
+             const host = await this.computerManager.addComputer(peer.address);
+@@ -535,7 +535,8 @@
+             await this.syncViewModelFromManager();
+             const live = this.viewModel.computers.find(c => c.uuid === host.uuid && c.isOnline);
+             if (!active() || !live || (live.isPaired && !live.serverCert)) return false;
+-            this.actions.handleComputerTap(live);
++            if (live.isPaired) await this.actions.handleQuickStream(live, true, true);
++            else this.actions.handleComputerTap(live);
+             return true;
+           }
+         })
+--- a/entry/src/main/ets/service/streaming/NvHttp.ets
++++ b/entry/src/main/ets/service/streaming/NvHttp.ets
+@@ -1101,7 +1101,8 @@
+   async getAppList(): Promise<AppEntry[]> {
+     Logger.info('NvHttp', `NvHttp.getAppList: serverCert=${this.serverCert ? '有(长度' + this.serverCert.length + ')' : '无'}, hasCertFiles=${this.hasCertificateFiles()}`);
+     // 与 Android 一致：只使用 HTTPS + 客户端证书，不 fallback 到 HTTP
+-    const response = await this.doHttpsRequestWithFrpRetry('applist');
++    const tunneled = /^127\.(12[89]|1[3-8][0-9]|19[01])\./.test(this.address);
++    const response = await this.doHttpsRequestWithFrpRetry('applist', tunneled ? { connectTimeout:20000, transferTimeout:25000 } : undefined);
+     Logger.info('NvHttp', `NvHttp.getAppList: HTTPS 请求成功`);
+     return this.parseAppList(response);
+   }

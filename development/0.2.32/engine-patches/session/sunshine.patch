@@ -1,0 +1,177 @@
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -1694,6 +1694,25 @@
+       pair<SunshineHTTPS>(resp, req);
+     };
+     https_server.resource["^/applist$"]["GET"] = applist;
++#ifdef _WIN32
++    // These two read-only resources inherit GameStream's paired-client TLS check.
++    // Use the capturer's DXGI order, which is also the order used by the display shortcut.
++    https_server.resource["^/directdesk-info$"]["GET"] = [](resp_https_t response, req_https_t) {
++      std::ostringstream info;
++      info << "DD1\n";
++      for (const auto &name : platf::display_names(platf::mem_type_e::dxgi)) {
++        const auto suffix = name.find_last_not_of("0123456789");
++        const auto id = suffix == std::string::npos ? std::string() : name.substr(suffix + 1);
++        info << (id.size() > 0 && id.size() <= 4 ? id : "0") << '\n';
++      }
++      response->write(info.str());
++    };
++    https_server.resource["^/directdesk-sample$"]["GET"] = [](resp_https_t response, req_https_t) {
++      // One fixed-size, non-configurable sample. Do not serve files or accept upload data.
++      static const std::string sample(1024 * 1024, 'D');
++      response->write(sample);
++    };
++#endif
+     https_server.resource["^/appasset$"]["GET"] = appasset;
+     https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
+       launch(host_audio, resp, req);
+--- a/src/platform/windows/audio.cpp
++++ b/src/platform/windows/audio.cpp
+@@ -13,6 +13,8 @@
+ #include <avrt.h>
+ #include <mmdeviceapi.h>
+ #include <newdev.h>
++#include <endpointvolume.h>
++#include <mutex>
+ #include <roapi.h>
+ #include <synchapi.h>
+ 
+@@ -560,6 +562,80 @@
+   /**
+    * @brief WASAPI microphone capture stream and endpoint notification state.
+    */
++  // The short-lived worker holds the actual mute. It observes the host process handle too,
++  // so terminating the host job still releases a physical speaker without a resident service.
++  struct physical_mute_t {
++    handle_t stop, worker;
++    ~physical_mute_t() {
++      if (stop) SetEvent(stop.get());
++      if (worker) WaitForSingleObject(worker.get(), 2000);
++    }
++    static std::shared_ptr<physical_mute_t> acquire(IMMDevice *device) {
++      static std::mutex guard;
++      static std::map<std::wstring, std::weak_ptr<physical_mute_t>> endpoints;
++      LPWSTR raw {};
++      if (!device || FAILED(device->GetId(&raw))) return {};
++      std::wstring id(raw);
++      CoTaskMemFree(raw);
++      if (id.size() > 256 || id.find_first_of(L"\"\r\n ") != std::wstring::npos) return {};
++      std::lock_guard lock(guard);
++      for (auto it = endpoints.begin(); it != endpoints.end();) {
++        if (it->second.expired()) it = endpoints.erase(it); else ++it;
++      }
++      if (auto other = endpoints[id].lock()) return other;
++      GUID guid {};
++      wchar_t uid[48] {}, exe[32768] {};
++      if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, uid, 48) || !GetModuleFileNameW(nullptr, exe, 32768)) return {};
++      const std::wstring name = L"Local\\DirectDesk.Audio." + std::wstring(uid);
++      auto state = std::make_shared<physical_mute_t>();
++      state->stop.reset(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
++      handle_t ready {CreateEventW(nullptr, TRUE, FALSE, (name + L".ready").c_str())};
++      if (!state->stop || !ready) return {};
++      std::wstring args = L"\"" + std::wstring(exe) + L"\" --directdesk-audio-guard " +
++                          std::to_wstring(GetCurrentProcessId()) + L" " + uid + L" " + id;
++      STARTUPINFOW si {}; si.cb = sizeof(si);
++      PROCESS_INFORMATION pi {};
++      if (!CreateProcessW(exe, args.data(), nullptr, nullptr, FALSE,
++                          CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi)) return {};
++      CloseHandle(pi.hThread);
++      state->worker.reset(pi.hProcess);
++      HANDLE waits[] = {ready.get(), state->worker.get()};
++      if (WaitForMultipleObjects(2, waits, FALSE, 3000) != WAIT_OBJECT_0) return {};
++      endpoints[id] = state;
++      return state;
++    }
++  };
++
++  int run_physical_mute_guard(const char *pid, const char *nonce, const char *endpoint) {
++    const auto id = utf_utils::from_utf8(endpoint);
++    const auto token = utf_utils::from_utf8(nonce);
++    GUID guid {};
++    if (id.empty() || id.size() > 256 || token.size() != 38 || FAILED(CLSIDFromString(token.c_str(), &guid))) return 2;
++    const std::wstring name = L"Local\\DirectDesk.Audio." + token;
++    handle_t stop {OpenEventW(SYNCHRONIZE, FALSE, name.c_str())};
++    handle_t ready {OpenEventW(EVENT_MODIFY_STATE, FALSE, (name + L".ready").c_str())};
++    handle_t owner {OpenProcess(SYNCHRONIZE, FALSE, strtoul(pid, nullptr, 10))};
++    const auto lock_name = L"Local\\DirectDesk.Audio.Endpoint." + std::to_wstring(std::hash<std::wstring>{}(id));
++    handle_t mutex {CreateMutexW(nullptr, FALSE, lock_name.c_str())};
++    if (!owner || !ready || !stop || !mutex || FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
++    HANDLE handles[] = {owner.get(), stop.get(), mutex.get()};
++    auto acquired = WaitForMultipleObjects(3, handles, FALSE, INFINITE);
++    if (acquired != WAIT_OBJECT_0 + 2 && acquired != WAIT_ABANDONED_0 + 2) return 4;
++    device_enum_t devices;
++    device_t device;
++    util::safe_ptr<IAudioEndpointVolume, Release<IAudioEndpointVolume>> volume;
++    BOOL before {};
++    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void **)&devices)) ||
++        FAILED(devices->GetDevice(id.c_str(), &device)) ||
++        FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void **)&volume)) ||
++        FAILED(volume->GetMute(&before)) || (!before && FAILED(volume->SetMute(TRUE, nullptr)))) return 5;
++    SetEvent(ready.get());
++    WaitForMultipleObjects(2, handles, FALSE, INFINITE);
++    const auto result = before || SUCCEEDED(volume->SetMute(FALSE, nullptr));
++    ReleaseMutex(mutex.get());
++    return result ? 0 : 6;
++  }
++
+   class mic_wasapi_t: public mic_t {
+   public:
+     /**
+@@ -837,6 +913,7 @@
+     }
+ 
+   public:
++    std::shared_ptr<physical_mute_t> physical_mute;
+     handle_t audio_event;  ///< Event signaled by WASAPI when captured audio is available.
+ 
+     device_enum_t device_enum;  ///< Device enum.
+@@ -1009,6 +1086,11 @@
+         return nullptr;
+       }
+ 
++      if (!host_audio_enabled && !extract_virtual_sink_info(assigned_sink)) {
++        mic->physical_mute = physical_mute_t::acquire(mic->device.get());
++        if (!mic->physical_mute) BOOST_LOG(warning) << "DirectDesk could not mute the playback endpoint";
++      }
++
+       // If this is a virtual sink, set a callback that will change the sink back if it's changed
+       auto virtual_sink_info = extract_virtual_sink_info(assigned_sink);
+       if (virtual_sink_info) {
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -182,7 +182,14 @@
+  * @param argv The arguments.
+  * @return Process or platform callback exit code.
+  */
++#ifdef _WIN32
++namespace platf::audio { int run_physical_mute_guard(const char *, const char *, const char *); }
++#endif
+ int main(int argc, char *argv[]) {
++#ifdef _WIN32
++  if (argc == 5 && std::string_view(argv[1]) == "--directdesk-audio-guard")
++    return platf::audio::run_physical_mute_guard(argv[2], argv[3], argv[4]);
++#endif
+ #ifdef __linux__
+   const bool privileged_execution = getauxval(AT_SECURE) != 0 || platf::has_elevated_privileges(true);
+   if (privileged_execution && !platf::sanitize_process_environment()) {
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -1147,6 +1147,17 @@
+    * @param packet Protocol packet being processed.
+    */
+   void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet) {
++#ifdef _WIN32
++    // DirectDesk v1's monitor selection is consumed here and never reaches the OS keyboard.
++    if (packet->flags == 0x40 && packet->modifiers == 0x00) {
++      const auto ordinal = static_cast<unsigned>(util::endian::little(packet->keyCode));
++      if (util::endian::little(packet->header.magic) == KEY_DOWN_EVENT_MAGIC && ordinal > 0 && ordinal <= 13) {
++        mail::man->event<int>(mail::switch_display)->raise(ordinal - 1);
++        BOOST_LOG(info) << "DirectDesk selected capture output " << ordinal;
++      }
++      return;
++    }
++#endif
+     if (!config::input.keyboard) {
+       return;
+     }

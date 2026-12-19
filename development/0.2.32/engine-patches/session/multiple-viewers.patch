@@ -1,0 +1,24 @@
+--- a/app/backend/computermanager.cpp
++++ b/app/backend/computermanager.cpp
+@@ -37,6 +37,9 @@
+         // The selected account peer can be several network hops beyond its local listener.
+         // Use the regular request timeout only for this explicit DirectDesk launch and endpoint.
+-        const bool accountBridge = address.address() == QStringLiteral("127.0.0.2") &&
+-                                   qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1";
++        const auto host = address.address().toLatin1();
++        const auto localBridge = qgetenv("DIRECTDESK_ACCOUNT_ADDRESS");
++        const bool accountBridge = qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" &&
++                                   (host == "127.0.0.2" ||
++                                    (host.startsWith("127.") && host == localBridge));
+         try {
+             serverInfo = http.getServerInfo(NvHTTP::NvLogLevel::NVLL_NONE, !accountBridge);
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1743,3 +1743,6 @@
+-    if (hostnameStr == "127.0.0.2" && qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1") {
++    const auto localBridge = qgetenv("DIRECTDESK_ACCOUNT_ADDRESS");
++    if (qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" &&
++        (hostnameStr == "127.0.0.2" ||
++         (hostnameStr.startsWith("127.") && hostnameStr == localBridge))) {
+         // The loopback bridge hides the encrypted tunnel from Qt's interface detection.
+         // Leave room inside its default 1280-byte MTU for IP, UDP and video headers.

@@ -1,0 +1,16 @@
+--- a/entry/src/main/ets/pages/PcListPageV2.ets
++++ b/entry/src/main/ets/pages/PcListPageV2.ets
+@@ -1,3 +1,4 @@
++import { HomeBackground } from '../components/HomeBackground';
+ import { PhonePeer } from '../service/network/PhoneAccount';
+ import { PhoneAccountPanel } from '../components/PhoneAccountPanel';
+ /*
+@@ -499,7 +500,7 @@
+     NavDestination() {
+     Stack() {
+       // 背景图层
+-      Column().width('100%').height('100%').linearGradient({ angle: 152, colors: [['#F0F6FC',0],['#CFDFEF',1]] })
++      HomeBackground()
+ 
+       // 主内容
+       Column() {

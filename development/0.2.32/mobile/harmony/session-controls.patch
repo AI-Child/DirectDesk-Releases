@@ -1,0 +1,26 @@
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -26,6 +26,7 @@
+ import { PerformanceOverlay } from '../components/PerformanceOverlay';
+ import { OptionPickerDialog, OptionPickerDialogConfig } from '../components/dialogs/OptionPickerDialog';
+ import { GameMenuDialog, GameMenuCallbacks } from '../components/dialogs/GameMenuDialog';
++import { SessionNetworkButton } from '../components/SessionNetworkButton';
+ import { StreamMenuManager } from '../components/StreamMenuManager';
+ import { StreamViewModel, TouchMode, StreamConnectionState } from '../viewmodel/StreamViewModel';
+ import { TouchInputHandler, TouchInputMode } from '../service/input/TouchInputHandler';
+@@ -3104,7 +3105,14 @@
+           .opacity(this.customKeyHitReady > 0 ? 1 : 0.99) // 父层刷新命中测试区域
+       }
+ 
+-      // 移除悬浮菜单按钮，改用返回手势触发菜单
++      if (this.viewModel.isConnected && !this.customKeyEditMode && !this.showKeyboardPanel &&
++        !this.showVirtualKeyboard && !this.showStreamReport && !this.menuMouseSuspended) {
++        SessionNetworkButton({
++          viewportHeight: this.viewModel.displayInfo.screenHeight,
++          readLatency: (): number => this.viewModel.getSession()?.getStats().networkLatency ?? 0,
++          openControls: (): void => { this.showStreamMenu(); }
++        })
++      }
+ 
+       // 系统键盘输入面板
+       if (this.showKeyboardPanel) {

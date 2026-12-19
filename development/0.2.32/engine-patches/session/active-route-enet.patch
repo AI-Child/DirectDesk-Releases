@@ -1,0 +1,23 @@
+diff --git a/include/enet/enet.h b/include/enet/enet.h
+--- a/include/enet/enet.h
++++ b/include/enet/enet.h
+@@ -401,6 +401,7 @@
+    size_t               duplicatePeers;              /**< optional number of allowed peers from duplicate IPs, defaults to ENET_PROTOCOL_MAXIMUM_PEER_ID */
+    size_t               maximumPacketSize;           /**< the maximum allowable packet size that may be sent or received on a peer */
+    size_t               maximumWaitingData;          /**< the maximum aggregate amount of buffer space a peer may use waiting for packets to be delivered */
++   enet_uint32          establishedTimeouts;          /**< connected peers lost to the local retransmission timeout */
+ } ENetHost;
+ 
+ /**
+diff --git a/protocol.c b/protocol.c
+--- a/protocol.c
++++ b/protocol.c
+@@ -1373,6 +1373,8 @@
+                ((1U << (outgoingCommand -> sendAttempts - 1)) >= peer -> timeoutLimit &&
+                  ENET_TIME_DIFFERENCE (host -> serviceTime, peer -> earliestTimeout) >= peer -> timeoutMinimum)))
+        {
++          if (peer -> state == ENET_PEER_STATE_CONNECTED)
++            ++ host -> establishedTimeouts;
+           enet_protocol_notify_disconnect (host, peer, event);
+ 
+           return 1;

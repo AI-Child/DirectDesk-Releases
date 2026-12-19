@@ -1,0 +1,46 @@
+--- a/src/platform/virtualhid_input.cpp
++++ b/src/platform/virtualhid_input.cpp
+@@ -465,7 +465,11 @@
+ 
+     lvh::CreateKeyboardOptions options;
+     options.profile = lvh::profiles::keyboard();
++#ifdef _WIN32
++    options.stable_id = "directdesk-desktop-keyboard";
++#else
+     options.stable_id = "sunshine-keyboard";
++#endif
+     auto created = runtime->create_keyboard(options);
+     if (created) {
+       keyboard = std::move(created.keyboard);
+@@ -482,7 +486,11 @@
+ 
+     lvh::CreateMouseOptions options;
+     options.profile = lvh::profiles::mouse();
++#ifdef _WIN32
++    options.stable_id = "directdesk-desktop-mouse";
++#else
+     options.stable_id = "sunshine-mouse";
++#endif
+     auto created = runtime->create_mouse(options);
+     if (created) {
+       mouse = std::move(created.mouse);
+--- a/src/directdesk/clipboard_windows.h
++++ b/src/directdesk/clipboard_windows.h
+@@ -48,6 +48,7 @@
+   INPUT input{};
+   input.type = INPUT_KEYBOARD;
+   input.ki.wVk = vk;
++  input.ki.dwExtraInfo = 0x44444931UL; // DirectDesk remote desktop input.
+   input.ki.dwFlags = release ? KEYEVENTF_KEYUP : 0;
+   return input;
+ }
+@@ -128,7 +129,8 @@
+   focus = nullptr;
+   if (!detail::unlocked()) return false;
+   HWND foreground = GetForegroundWindow();
+-  if (!foreground || !IsWindowVisible(foreground) || IsIconic(foreground)) return false;
++  if (!foreground || !IsWindowVisible(foreground) || IsIconic(foreground) ||
++      GetPropW(foreground, L"DirectDesk.Session")) return false;
+   const DWORD thread = GetWindowThreadProcessId(foreground, nullptr);
+   GUITHREADINFO gui{};
+   gui.cbSize = sizeof(gui);

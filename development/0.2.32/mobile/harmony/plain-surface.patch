@@ -1,0 +1,50 @@
+--- a/entry/src/main/ets/components/PcListTitleBar.ets
++++ b/entry/src/main/ets/components/PcListTitleBar.ets
+@@ -65,6 +65,6 @@
+         this.iconButton($r('app.media.ic_settings'), '设置', 'phoneSettings', this.config.onSettingsClick)
+       }.width('100%')
+       PhoneUpdateButton({ compact: true, deviceStatus: this.config.totalCount > 0 ? this.config.onlineCount + ' 在线 / ' + this.config.totalCount + ' 台设备' : '' })
+-    }.width('100%').padding({ left: 16, right: 16, top: this.topSafeHeight, bottom: 12 })
++    }.width('100%').backgroundColor(AppColors.Background).padding({ left: 16, right: 16, top: this.topSafeHeight, bottom: 12 })
+   }
+ }
+--- a/entry/src/main/ets/utils/BackgroundImageUtil.ets
++++ b/entry/src/main/ets/utils/BackgroundImageUtil.ets
+@@ -73,7 +73,7 @@
+   private context: common.Context | null = null;
+   private directory: string = '';
+   private index: PipwReviewIndex | null = null;
+-  private cachedType: BackgroundImageType = BackgroundImageType.DEFAULT;
++  private cachedType: BackgroundImageType = BackgroundImageType.NONE;
+   private cachedImageData: ArrayBuffer | null = null;
+   private cachedImageUrl: string = '';
+   private localCachePath: string = '';
+@@ -185,7 +185,7 @@
+   }
+ 
+   private async resolveRequest(): Promise<BackgroundRequest> {
+-    let type = await PreferencesUtil.get<string>(TYPE_KEY, BackgroundImageType.DEFAULT) as BackgroundImageType;
++    let type = await PreferencesUtil.get<string>(TYPE_KEY, BackgroundImageType.NONE) as BackgroundImageType;
+     const pool = this.getPool();
+     let base = '';
+     if (type === BackgroundImageType.API) {
+@@ -216,7 +216,7 @@
+   }
+ 
+   async getBackgroundImageType(): Promise<BackgroundImageType> {
+-    return await PreferencesUtil.get<string>(TYPE_KEY, BackgroundImageType.DEFAULT) as BackgroundImageType;
++    return await PreferencesUtil.get<string>(TYPE_KEY, BackgroundImageType.NONE) as BackgroundImageType;
+   }
+ 
+   /** One load attempt; a rejected Pipw image never starts another random API request as a UI fallback. */
+--- a/entry/src/main/ets/pages/SettingsPageV2.ets
++++ b/entry/src/main/ets/pages/SettingsPageV2.ets
+@@ -698,7 +698,7 @@
+       
+       // UI 设置
+       // smallIconMode 由 UiSettings 统一管理（由 EntryAbility 在启动时预加载到 AppStorage）
+-      this.backgroundImageType = await PreferencesUtil.get<string>(SettingsKeys.BACKGROUND_IMAGE_TYPE, 'default');
++      this.backgroundImageType = await PreferencesUtil.get<string>(SettingsKeys.BACKGROUND_IMAGE_TYPE, 'none');
+       this.backgroundImageUrl = await PreferencesUtil.get<string>(SettingsKeys.BACKGROUND_IMAGE_URL, '');
+       this.resumeStream = await this.loadBoolean(SettingsKeys.RESUME_STREAM, false);
+       this.developerMode = await this.loadBoolean(SettingsKeys.DEVELOPER_MODE, false);

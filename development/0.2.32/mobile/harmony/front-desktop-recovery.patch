@@ -1,0 +1,129 @@
+--- a/entry/src/main/ets/viewmodel/StreamViewModel.ets
++++ b/entry/src/main/ets/viewmodel/StreamViewModel.ets
+@@ -178,7 +178,7 @@
+   private disposed: boolean = false;
+   
+   // 连接终止回调（由 StreamPage 设置）
+-  private connectionTerminatedCallback: ((errorCode: number) => void) | null = null;
++  private connectionTerminatedCallback: ((errorCode: number, hadVideo: boolean) => void) | null = null;
+   // 分辨率变化回调（服务端分辨率/旋转变化时通知 StreamPage 更新布局）
+   private resolutionChangedCallback: ((width: number, height: number) => void) | null = null;
+   // 连接状态回调（用于端口诊断等）
+@@ -210,7 +210,7 @@
+    * 设置连接终止回调
+    * errorCode: 0 = 服务器正常关闭, <0 = 连接错误
+    */
+-  setConnectionTerminatedCallback(callback: ((errorCode: number) => void) | null): void {
++  setConnectionTerminatedCallback(callback: ((errorCode: number, hadVideo: boolean) => void) | null): void {
+     this.connectionTerminatedCallback = callback;
+   }
+ 
+@@ -381,10 +381,11 @@
+       // 设置连接终止回调
+       this.streamingSession.setConnectionTerminatedCallback((errorCode: number) => {
+         Logger.info('StreamViewModel', `StreamViewModel: 连接终止回调 errorCode=${errorCode}`);
++        const hadVideo = this.connectionState === StreamConnectionState.CONNECTED;
+         this.stopFirstFrameWatcher();
+         this.connectionState = StreamConnectionState.DISCONNECTED;
+         if (this.connectionTerminatedCallback) {
+-          this.connectionTerminatedCallback(errorCode);
++          this.connectionTerminatedCallback(errorCode, hadVideo);
+         }
+       });
+       
+--- a/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets
++++ b/entry/src/main/ets/service/streaming/StreamLifecycleManager.ets
+@@ -455,13 +455,19 @@
+    *           -105 = 控制连接超时
+    *           -106 = 音视频连接自动恢复失败
+    */
+-  handleConnectionTerminated(errorCode: number): void {
++  handleConnectionTerminated(errorCode: number, recoverAccountDesktop?: () => void): void {
+     Logger.info('StreamLifecycleManager', `StreamPage: 连接终止, errorCode=${errorCode}, inBackground=${this.wasInBackground}`);
+ 
+     // 拦截器是消费型的：连接已终止但停留在串流页期间（典型：断连错误对话框
+     // 等待用户确认），物理按键会被吞掉且无处转发，键盘无法操作对话框。
+     // 立即停用，不等 stopStreaming 的清理流程；重连成功后由 reconnectStreaming 重新启动
+     this.callbacks?.stopKeyboardForwarding();
++
++    const ML_ERROR_DIRECTDESK_ACK_TIMEOUT = -107;
++    if (!this.wasInBackground && errorCode === ML_ERROR_DIRECTDESK_ACK_TIMEOUT && recoverAccountDesktop) {
++      recoverAccountDesktop();
++      return;
++    }
+ 
+     const ML_ERROR_GRACEFUL_TERMINATION = 0;
+     const ML_ERROR_NO_VIDEO_TRAFFIC = -100;
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -54,6 +54,7 @@
+   BUTTON_ACTION_RELEASE
+ } from '../service/streaming/MoonBridge';
+ import { SuperCmd, NvHttp } from '../service/streaming/NvHttp';
++import { restorePhoneDesktop } from '../service/network/PhoneNetwork';
+ import { VirtualKey, KeyAction, sendShortcutKeys } from '../service/customkey/CustomKeyTypes';
+ import { pointer } from '@kit.InputKit';
+ import { InputInterceptorService } from '../service/input/InputInterceptorService';
+@@ -357,6 +358,7 @@
+   private cmdList: SuperCmd[] = [];  // 超级指令列表
+   private enableBackgroundTask: boolean = true;  // 后台保活开关
+   private endStreamReportEnabled: boolean = false;  // 结束串流显示数据/战报开关
++  private reconnectInProgress: boolean = false;
+   private streamStartedAtMs: number = 0;  // 本次串流真正连上后的时间戳
+   private pendingStreamShutdown: Promise<void> | null = null;
+   private pendingStreamShutdownLabel: string = '';
+@@ -1904,9 +1906,15 @@
+       }
+       
+       // 设置连接终止回调
+-      this.viewModel.setConnectionTerminatedCallback((errorCode: number) => {
++      this.viewModel.setConnectionTerminatedCallback((errorCode: number, hadVideo: boolean) => {
+         this.stopClipboardSync();
+-        this.lifecycleManager.handleConnectionTerminated(errorCode);
++        const desktop = ComputerManager.getInstance().getComputer(this.computerId);
++        const address = desktop?.address ?? '';
++        let recover: (() => void) | undefined;
++        if (hadVideo && NvHttp.isAccountTunnelAddress(address)) {
++          recover = (): void => { this.reconnectStreaming(address); };
++        }
++        this.lifecycleManager.handleConnectionTerminated(errorCode, recover);
+       });
+ 
+       // 设置分辨率变化回调（服务端屏幕旋转/分辨率变化时同步客户端布局）
+@@ -2473,7 +2481,9 @@
+    * 重连串流（后台保活关闭时从后台恢复使用）
+    * 静默停止当前会话，然后重新启动串流，不导航离开页面
+    */
+-  async reconnectStreaming(): Promise<void> {
++  async reconnectStreaming(accountEndpoint: string = ''): Promise<void> {
++    if (this.pageDisposed || this.streamExiting || this.reconnectInProgress) return;
++    this.reconnectInProgress = true;
+     Logger.info('StreamPage', '[StreamPage] 开始重连串流...');
+     try {
+       this.stopClipboardSync();
+@@ -2485,7 +2495,13 @@
+       this.touchInputHandler.setDs5TouchpadSink(null);
+       this.touchInputHandler.setDs5TouchpadFeedbackCallback(null);
+       await this.viewModel.stopStreaming();
+-      if (this.pageDisposed || this.streamExiting) return;
++      const active = (): boolean => !this.pageDisposed && !this.streamExiting && this.reconnectInProgress;
++      if (!active()) return;
++      if (accountEndpoint && !(await restorePhoneDesktop(accountEndpoint, active))) {
++        if (!active()) return;
++        throw new Error('未能确认原来的桌面连接。');
++      }
++      if (!active()) return;
+       // stopStreaming() 等待期间可能重新收到触摸事件，启动新会话前再次清理。
+       this.clearDs5TouchpadZoneVisualState();
+       Logger.info('StreamPage', '[StreamPage] 旧会话已停止，开始重新连接...');
+@@ -2522,7 +2538,9 @@
+     } catch (err) {
+       this.resetStreamFrameHints();
+       Logger.error('StreamPage', '[StreamPage] 重连串流失败:', err);
+-      ToastQueue.show({ message: '重连失败，请手动重试' });
++      if (!this.pageDisposed && !this.streamExiting) ToastQueue.show({ message: '重连失败，请手动重试' });
++    } finally {
++      this.reconnectInProgress = false;
+     }
+   }
+   

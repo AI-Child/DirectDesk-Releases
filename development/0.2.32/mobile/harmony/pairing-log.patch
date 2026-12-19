@@ -1,0 +1,10 @@
+--- a/entry/src/main/ets/service/network/PairingManager.ets
++++ b/entry/src/main/ets/service/network/PairingManager.ets
+@@ -513,7 +513,6 @@
+     try {
+       // ============ 步骤 1: 发送 salt 和客户端证书，获取服务器证书 ============
+       Logger.info('PairingManager', 'PairingManager: 步骤1 - 发送 salt 和客户端证书');
+-      Logger.info('PairingManager', `PairingManager: PIN = ${pin}`);
+ 
+       const salt = CryptoUtil.generateRandomBytes(16);
+       const saltedPin = CryptoUtil.saltPin(salt, pin);

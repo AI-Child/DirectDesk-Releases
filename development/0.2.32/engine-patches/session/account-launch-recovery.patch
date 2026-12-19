@@ -1,0 +1,34 @@
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -40,6 +40,7 @@
+ #include <QGuiApplication>
+ #include <QCursor>
+ #include <QScreen>
++#include <QHostAddress>
+ #ifdef Q_OS_WIN32
+ #include <SDL_syswm.h>
+ #include "deskstatsfooter.h"
+@@ -1735,6 +1736,23 @@
+         emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
+         return false;
+     } catch (const QtNetworkReplyException& e) {
++#ifdef Q_OS_WIN32
++        const auto bridge = QHostAddress(QString::fromUtf8(qgetenv("DIRECTDESK_ACCOUNT_ADDRESS")));
++        const auto error = e.getError();
++        if (qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" &&
++                qgetenv("DIRECTDESK_REPORT_RTSP_FAILURE") == "1" &&
++                bridge.isLoopback() && bridge == QHostAddress(m_Computer->activeAddress.address()) &&
++                !m_Computer->serverCert.isNull() &&
++                (error == QNetworkReply::RemoteHostClosedError || error == QNetworkReply::TimeoutError ||
++                 error == QNetworkReply::UnknownNetworkError)) {
++            // The host may already have accepted the request. Use the launcher's
++            // bounded recovery window so the old RTSP reservation can expire
++            // before opening a new authenticated session.
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DirectDesk account launch response interrupted; waiting for recovery");
++            emit stageFailed(QString(), int(error), QString(), 75);
++            return false;
++        }
++#endif
+         emit displayLaunchError(e.toQString());
+         return false;
+     }

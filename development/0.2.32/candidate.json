@@ -1,0 +1,7 @@
+{
+  "version": "0.2.32",
+  "mobileBuilds": {
+    "harmony": 20090,
+    "android": 20088
+  }
+}

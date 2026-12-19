@@ -1,0 +1,157 @@
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -43,6 +43,7 @@
+ #ifdef Q_OS_WIN32
+ #include <SDL_syswm.h>
+ #include "deskstatsfooter.h"
++#include "desklatencytrace.h"
+ #endif
+ 
+ #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+@@ -2086,12 +2087,14 @@
+ #ifdef Q_OS_WIN32
+     HWND deskWindow = nullptr;
+     DeskStatsFooter footer;
++    DeskLatencyTrace latencyTrace;
+     Uint32 deskPoll = 0;
+     if (qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1) {
+         SDL_SysWMinfo info {};
+         SDL_VERSION(&info.version);
+         if (SDL_GetWindowWMInfo(m_Window, &info)) {
+             deskWindow = info.info.win.window;
++            latencyTrace.configure(qEnvironmentVariable("DIRECTDESK_LATENCY_TRACE_DIR"));
+             if (footer.attach(deskWindow, useEngineStats, m_DeskOutputs.size() > 1 &&
+                               qEnvironmentVariableIntValue("DIRECTDESK_MONITOR_TABS") == 1)) useEngineStats = false;
+             for (int i = 0; i < m_DeskOutputs.size(); ++i) {
+@@ -2128,6 +2131,7 @@
+             SetPropW(deskWindow, L"DirectDesk.Mbps10", reinterpret_cast<HANDLE>(quintptr(m_DeskRate.loadRelaxed() + 1)));
+             uint32_t rtt, variance;
+             const bool hasRtt = LiGetEstimatedRttInfo(&rtt, &variance);
++            latencyTrace.poll(deskWindow, hasRtt ? int(qMin(rtt, 60000u)) : -1, m_DeskFps.loadRelaxed());
+             if (hasRtt) {
+                 SetPropW(deskWindow, L"DirectDesk.Rtt", reinterpret_cast<HANDLE>(quintptr(qMin(rtt, 60000u) + 1)));
+             } else {
+@@ -2150,7 +2154,12 @@
+         // NB: This behavior was introduced in SDL 2.0.16, but had a few critical
+         // issues that could cause indefinite timeouts, delayed joystick detection,
+         // and other problems.
+-        if (!SDL_WaitEventTimeout(&event, 1000)) {
++        int waitMs = 1000;
++#ifdef Q_OS_WIN32
++        // The render thread may be active without waking this event loop.
++        if (latencyTrace.pending()) waitMs = 100;
++#endif
++        if (!SDL_WaitEventTimeout(&event, waitMs)) {
+             presence.runCallbacks();
+             continue;
+         }
+--- /dev/null
++++ b/app/streaming/desklatencytrace.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <QDir>
++#include <QElapsedTimer>
++#include <QFile>
++
++// Opt-in local trace for one remote window. No desktop content, peer address
++// or account data is written. The normal window displays the smoothed RTT.
++class DeskLatencyTrace
++{
++public:
++    void configure(const QString& folder) {
++        if (!QDir::isAbsolutePath(folder) || !QDir(folder).exists()) return;
++        m_file.setFileName(QDir(folder).filePath(QStringLiteral("stream-%1.csv").arg(GetCurrentProcessId())));
++    }
++
++    bool pending() const { return !m_file.fileName().isEmpty() && !m_finished; }
++
++    void poll(HWND window, int estimate, int fps10) {
++        if (!pending()) return;
++        const auto stamp = reinterpret_cast<quintptr>(GetPropW(window, L"DirectDesk.RenderTick"));
++        if (!m_clock.isValid()) {
++            if (!stamp) return;
++            if (!m_file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
++                    m_file.write("elapsedMs,acks,over4Ms,worstAckUs,estimateMs,renderAgeMs,fps10\n") < 0) {
++                m_finished = true;
++                return;
++            }
++            m_clock.start();
++            CONTROL_RTT_WINDOW previous;
++            LiReadControlRttWindow(true, &previous);
++            return;
++        }
++        const qint64 elapsed = m_clock.elapsed();
++        if (elapsed - m_last < 1000) return;
++        m_last = elapsed;
++        m_finished = elapsed >= 12 * 60 * 1000;
++        CONTROL_RTT_WINDOW samples;
++        LiReadControlRttWindow(!m_finished, &samples);
++        const qint64 age = stamp ? qint64(GetTickCount() - DWORD(stamp - 1)) : -1;
++        const QByteArray row = QByteArray::number(elapsed) + ',' + QByteArray::number(samples.samples) + ',' +
++                QByteArray::number(samples.overFourMs) + ',' + QByteArray::number(samples.worstUs) + ',' +
++                QByteArray::number(estimate) + ',' + QByteArray::number(age) + ',' + QByteArray::number(fps10) + '\n';
++        if (m_file.write(row) != row.size() || !m_file.flush()) {
++            m_finished = true;
++            LiReadControlRttWindow(false, &samples);
++        }
++        if (m_finished) m_file.close();
++    }
++
++private:
++    QFile m_file;
++    QElapsedTimer m_clock;
++    qint64 m_last = 0;
++    bool m_finished = false;
++};
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp
+@@ -268,8 +268,10 @@
+     if (qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1) {
+         SDL_SysWMinfo info {};
+         SDL_VERSION(&info.version);
+-        if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_WINDOWS)
++        if (SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
+             m_DirectDeskWindow = info.info.win.window;
++            m_DirectDeskTraceFrames = qEnvironmentVariableIsSet("DIRECTDESK_LATENCY_TRACE_DIR");
++        }
+     }
+ #endif
+ 
+@@ -349,10 +351,22 @@
+     if (m_DirectDeskWindow) {
+         const auto window = static_cast<HWND>(m_DirectDeskWindow);
+         // Decoder probes also render test frames. Publish readiness only on the actual stream window.
+-        if (GetPropW(window, L"DirectDesk.Session") &&
+-                SetPropW(window, L"DirectDesk.FirstFrame", reinterpret_cast<HANDLE>(1))) {
+-            m_DirectDeskWindow = nullptr;
+-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DirectDesk first frame submitted to display");
++        if (GetPropW(window, L"DirectDesk.Session")) {
++            bool firstFrame = GetPropW(window, L"DirectDesk.FirstFrame") != nullptr;
++            if (!firstFrame) {
++                firstFrame = SetPropW(window, L"DirectDesk.FirstFrame", reinterpret_cast<HANDLE>(1)) != 0;
++                if (firstFrame)
++                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DirectDesk first frame submitted to display");
++            }
++            if (m_DirectDeskTraceFrames) {
++                const DWORD now = GetTickCount();
++                if (!m_DirectDeskLastFrameStamp || now - m_DirectDeskLastFrameStamp >= 250) {
++                    m_DirectDeskLastFrameStamp = now;
++                    SetPropW(window, L"DirectDesk.RenderTick", reinterpret_cast<HANDLE>(quintptr(now) + 1));
++                }
++            } else if (firstFrame) {
++                m_DirectDeskWindow = nullptr;
++            }
+         }
+     }
+ #endif
+--- a/app/streaming/video/ffmpeg-renderers/pacer/pacer.h
++++ b/app/streaming/video/ffmpeg-renderers/pacer/pacer.h
+@@ -77,5 +77,7 @@
+     int m_RendererAttributes;
+ #ifdef Q_OS_WIN32
+     void* m_DirectDeskWindow = nullptr;
++    bool m_DirectDeskTraceFrames = false;
++    uint32_t m_DirectDeskLastFrameStamp = 0;
+ #endif
+ };

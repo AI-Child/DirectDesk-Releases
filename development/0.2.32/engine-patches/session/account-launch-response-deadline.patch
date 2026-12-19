@@ -1,0 +1,37 @@
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -18,6 +18,7 @@
+ #define FAST_FAIL_TIMEOUT_MS 2000
+ #define REQUEST_TIMEOUT_MS 5000
+ #define LAUNCH_TIMEOUT_MS 120000
++#define DIRECTDESK_LAUNCH_TIMEOUT_MS 15000
+ #define RESUME_TIMEOUT_MS 30000
+ #define QUIT_TIMEOUT_MS 30000
+ 
+@@ -221,6 +222,17 @@
+             throw GfeHttpResponseException(412, tr("Update DirectDesk on the remote computer to use view-only mode."));
+     }
+ 
++    int launchTimeout = LAUNCH_TIMEOUT_MS;
++#ifdef Q_OS_WIN32
++    const auto bridge = QHostAddress(QString::fromUtf8(qgetenv("DIRECTDESK_ACCOUNT_ADDRESS")));
++    if (qgetenv("DIRECTDESK_ACCOUNT_BRIDGE") == "1" && qgetenv("DIRECTDESK_REPORT_RTSP_FAILURE") == "1" &&
++            bridge.isLoopback() && bridge == QHostAddress(m_BaseUrlHttps.host()) && !m_ServerCert.isNull()) {
++        // The local account bridge can stay open after a partial host reply. Let
++        // the launcher recover the verified peer instead of waiting two minutes.
++        launchTimeout = DIRECTDESK_LAUNCH_TIMEOUT_MS;
++    }
++#endif
++
+     QString response =
+             openConnectionToString(m_BaseUrlHttps,
+                                    verb,
+@@ -248,7 +260,7 @@
+                                    "&gcmap="+QString::number(gamepadMask)+
+                                    "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
+                                    LiGetLaunchUrlQueryParameters(),
+-                                   LAUNCH_TIMEOUT_MS);
++                                   launchTimeout);
+ 
+     qInfo() << "Launch response:" << response;
+ 

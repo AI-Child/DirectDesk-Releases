@@ -1,0 +1,137 @@
+--- a/src/video/windows/SDL_windowsevents.c
++++ b/src/video/windows/SDL_windowsevents.c
+@@ -186,6 +186,19 @@
+     return timestamp;
+ }
+ 
++// Only this viewer discards input already delivered by a DirectDesk host.
++static bool WIN_DirectDeskRemoteInput(ULONG_PTR extra)
++{
++    return extra == 0x44444931UL && SDL_GetHintBoolean("DIRECTDESK_SESSION_UI", false);
++}
++
++static bool WIN_DirectDeskInputMessage(UINT message)
++{
++    return ((message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
++            (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST)) &&
++           WIN_DirectDeskRemoteInput((ULONG_PTR)GetMessageExtraInfo());
++}
++
+ // A message hook called before TranslateMessage()
+ static SDL_WindowsMessageHook g_WindowsMessageHook = NULL;
+ static void *g_WindowsMessageHookData = NULL;
+@@ -479,6 +492,9 @@
+     SDL_Scancode scanCode;
+ 
+     if (nCode < 0 || nCode != HC_ACTION) {
++        return CallNextHookEx(NULL, nCode, wParam, lParam);
++    }
++    if (WIN_DirectDeskRemoteInput(hookData->dwExtraInfo)) {
+         return CallNextHookEx(NULL, nCode, wParam, lParam);
+     }
+     if (hookData->scanCode == 0x21d) {
+@@ -572,6 +588,9 @@
+         { RI_MOUSE_BUTTON_5_UP, SDL_BUTTON_X2, false }
+     };
+ 
++    if (WIN_DirectDeskRemoteInput(rawmouse->ulExtraInformation)) {
++        return;
++    }
+     int dx = (int)rawmouse->lLastX;
+     int dy = (int)rawmouse->lLastY;
+     bool haveMotion = (dx || dy);
+@@ -736,7 +755,7 @@
+ {
+     SDL_KeyboardID keyboardID = (SDL_KeyboardID)(uintptr_t)hDevice;
+ 
+-    if (!data->raw_keyboard_enabled) {
++    if (!data->raw_keyboard_enabled || WIN_DirectDeskRemoteInput(rawkeyboard->ExtraInformation)) {
+         return;
+     }
+ 
+@@ -1173,6 +1192,13 @@
+ #endif
+     if (!data) {
+         return CallWindowProc(DefWindowProc, hwnd, msg, wParam, lParam);
++    }
++
++    if (WIN_DirectDeskInputMessage(msg)) {
++        return (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK) ? TRUE : 0;
++    }
++    if (msg == WM_MOUSEACTIVATE && WIN_DirectDeskRemoteInput((ULONG_PTR)GetMessageExtraInfo())) {
++        return MA_NOACTIVATEANDEAT;
+     }
+ 
+ #ifdef WMMSG_DEBUG
+@@ -1495,8 +1521,15 @@
+         /* SDL_Mouse *mouse = SDL_GetMouse(); */
+         if (!data->videodata->raw_mouse_enabled) {
+             if (GetMouseMessageSource((ULONG)GetMessageExtraInfo()) == SDL_MOUSE_EVENT_SOURCE_MOUSE &&
+                 lParam != data->last_pointer_update) {
+-                WIN_CheckWParamMouseButtons(WIN_GetEventTimestamp(), wParam, data, SDL_GLOBAL_MOUSE_ID);
++                const Uint64 timestamp = WIN_GetEventTimestamp();
++                if (SDL_GetHintBoolean("DIRECTDESK_SESSION_UI", false)) {
++                    // A click may arrive without prior motion after the desktop viewport changes.
++                    // The message coordinates belong to this window and this local click.
++                    SDL_SendMouseMotion(timestamp, data->window, SDL_GLOBAL_MOUSE_ID, false,
++                                        (float)GET_X_LPARAM(lParam), (float)GET_Y_LPARAM(lParam));
++                }
++                WIN_CheckWParamMouseButtons(timestamp, wParam, data, SDL_GLOBAL_MOUSE_ID);
+             }
+         }
+     } break;
+@@ -2560,7 +2593,9 @@
+                 }
+             }
+             // Always translate the message in case it's a non-SDL window (e.g. with Qt integration)
+-            TranslateMessage(&msg);
++            if (!WIN_DirectDeskInputMessage(msg.message) || !WIN_GetWindowDataFromHWND(msg.hwnd)) {
++                TranslateMessage(&msg);
++            }
+             DispatchMessage(&msg);
+             return 1;
+         } else {
+@@ -2591,7 +2626,9 @@
+             WIN_SetMessageTick(msg.time);
+ 
+             // Always translate the message in case it's a non-SDL window (e.g. with Qt integration)
+-            TranslateMessage(&msg);
++            if (!WIN_DirectDeskInputMessage(msg.message) || !WIN_GetWindowDataFromHWND(msg.hwnd)) {
++                TranslateMessage(&msg);
++            }
+             DispatchMessage(&msg);
+         }
+ 
+@@ -2641,7 +2678,9 @@
+             WIN_SetMessageTick(msg.time);
+ 
+             // Always translate the message in case it's a non-SDL window (e.g. with Qt integration)
+-            TranslateMessage(&msg);
++            if (!WIN_DirectDeskInputMessage(msg.message) || !WIN_GetWindowDataFromHWND(msg.hwnd)) {
++                TranslateMessage(&msg);
++            }
+             DispatchMessage(&msg);
+ 
+             // Make sure we don't busy loop here forever if there are lots of events coming in
+@@ -2720,7 +2759,9 @@
+     // Formerly WIN_UpdateMouseCapture().
+     // TODO: can this go before clipcursor?
+     focusWindow = SDL_GetKeyboardFocus();
+-    if (focusWindow && (focusWindow->flags & SDL_WINDOW_MOUSE_CAPTURE)) {
++    if (focusWindow && (focusWindow->flags & SDL_WINDOW_MOUSE_CAPTURE) &&
++        !SDL_GetHintBoolean("DIRECTDESK_SESSION_UI", false)) {
++        // A global cursor snapshot has no event origin; the DirectDesk viewer uses mouse messages.
+         SDL_WindowData *data = focusWindow->internal;
+ 
+         if (!data->mouse_tracked) {
+--- a/src/video/windows/SDL_windowsvideo.c
++++ b/src/video/windows/SDL_windowsvideo.c
+@@ -617,7 +617,7 @@
+     SDL_Log("DPI awareness: %s", WIN_GetDPIAwareness(_this));
+ #endif
+ 
+-    if (SDL_GetHintBoolean(SDL_HINT_WINDOWS_GAMEINPUT, false)) {
++    if (SDL_GetHintBoolean(SDL_HINT_WINDOWS_GAMEINPUT, false) && !SDL_GetHintBoolean("DIRECTDESK_SESSION_UI", false)) {
+         WIN_InitGameInput(_this);
+     }
+ 

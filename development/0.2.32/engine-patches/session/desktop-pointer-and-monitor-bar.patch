@@ -1,0 +1,127 @@
+--- a/app/streaming/input/input.cpp
++++ b/app/streaming/input/input.cpp
+@@ -22,7 +22,8 @@
+       m_FakeMouseCaptureActive(false),
+       m_KeyboardCaptureActive(false),
+       m_CaptureSystemKeysMode(prefs.captureSysKeysMode),
+-      m_MouseCursorCapturedVisibilityState(SDL_DISABLE),
++      m_MouseCursorCapturedVisibilityState(prefs.absoluteMouseMode &&
++              qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1 ? SDL_ENABLE : SDL_DISABLE),
+       m_LongPressTimer(0),
+       m_StreamWidth(streamWidth),
+       m_StreamHeight(streamHeight),
+--- a/app/streaming/deskstatsfooter.h
++++ b/app/streaming/deskstatsfooter.h
+@@ -18,7 +18,7 @@
+ class DeskStatsFooter
+ {
+ public:
+-    bool attach(HWND window, bool visible) {
++    bool attach(HWND window, bool visible, bool monitorTabs) {
+         if (!SetWindowSubclass(window, frameProc, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
+         m_window = window;
+         const QString path = qEnvironmentVariable("DIRECTDESK_VIEWER_SETTINGS");
+@@ -28,6 +28,7 @@
+             if (validSize(stored)) m_size = stored;
+         }
+         m_visible = visible;
++        m_monitorTabs = monitorTabs;
+         publishSize();
+         updateFrame();
+         return true;
+@@ -39,6 +40,7 @@
+             RemoveWindowSubclass(window, frameProc, 1);
+             RemovePropW(window, L"DirectDesk.StatsSize");
+             RemovePropW(window, L"DirectDesk.StatsHeight");
++            RemovePropW(window, L"DirectDesk.MonitorBarHeight");
+             RemovePropW(window, L"DirectDesk.StatsSaveFailed");
+             RemovePropW(window, L"DirectDesk.NewStatsSize");
+             SetWindowPos(window, nullptr, 0, 0, 0, 0, frameFlags);
+@@ -95,6 +97,7 @@
+     void updateFrame() {
+         SetWindowPos(m_window, nullptr, 0, 0, 0, 0, frameFlags);
+         RedrawWindow(m_window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
++        paintHeader();
+         if (m_visible) paint();
+     }
+ 
+@@ -104,6 +107,28 @@
+         POINT corner{0, client.bottom};
+         ClientToScreen(m_window, &corner);
+         return {corner.x, corner.y, corner.x + client.right, corner.y + m_reserved};
++    }
++
++    RECT headerInScreen() const {
++        RECT client{};
++        GetClientRect(m_window, &client);
++        POINT origin{0, 0};
++        ClientToScreen(m_window, &origin);
++        return {origin.x, origin.y - m_header, origin.x + client.right, origin.y};
++    }
++
++    void paintHeader() {
++        if (!m_window || !m_header || IsIconic(m_window)) return;
++        RECT frame{}, strip = headerInScreen();
++        if (!GetWindowRect(m_window, &frame)) return;
++        OffsetRect(&strip, -frame.left, -frame.top);
++        HDC dc = GetWindowDC(m_window);
++        if (dc) {
++            const auto oldColor = SetDCBrushColor(dc, RGB(37, 52, 65));
++            FillRect(dc, &strip, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
++            SetDCBrushColor(dc, oldColor);
++            ReleaseDC(m_window, dc);
++        }
+     }
+ 
+     void paint() {
+@@ -152,9 +177,17 @@
+                                   : reinterpret_cast<RECT*>(lParam);
+             const int height = qMax(0, int(client->bottom - client->top));
+             self->m_reserved = self->m_visible ? qMin(self->scaled(self->m_size + 4), height / 3) : 0;
++            self->m_header = self->m_monitorTabs ? qMin(self->scaled(28), height / 3) : 0;
++            client->top += self->m_header;
+             client->bottom -= self->m_reserved;
++            SetPropW(window, L"DirectDesk.MonitorBarHeight", reinterpret_cast<HANDLE>(quintptr(self->m_header)));
+             SetPropW(window, L"DirectDesk.StatsHeight", reinterpret_cast<HANDLE>(quintptr(self->m_reserved)));
+             return result;
++        }
++        if (message == WM_NCHITTEST && self->m_header) {
++            const RECT header = self->headerInScreen();
++            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
++            if (PtInRect(&header, point)) return HTCAPTION;
+         }
+         if (message == WM_NCHITTEST && self->m_visible && self->m_reserved) {
+             const RECT strip = self->stripInScreen();
+@@ -162,14 +195,18 @@
+             if (PtInRect(&strip, cursor)) return HTTRANSPARENT;
+         }
+         const LRESULT result = DefSubclassProc(window, message, wParam, lParam);
+-        if (message == WM_NCPAINT || message == WM_NCACTIVATE) self->paint();
++        if (message == WM_NCPAINT || message == WM_NCACTIVATE) {
++            self->paintHeader();
++            self->paint();
++        }
+         return result;
+     }
+ 
+     HWND m_window = nullptr;
+     HFONT m_font = nullptr;
+     int m_size = 15, m_fontPixels = 0, m_reserved = 0;
+-    bool m_visible = false;
++    int m_header = 0;
++    bool m_visible = false, m_monitorTabs = false;
+     QString m_text;
+     std::unique_ptr<QSettings> m_settings;
+ };
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -2071,7 +2071,8 @@
+         SDL_VERSION(&info.version);
+         if (SDL_GetWindowWMInfo(m_Window, &info)) {
+             deskWindow = info.info.win.window;
+-            if (footer.attach(deskWindow, useEngineStats)) useEngineStats = false;
++            if (footer.attach(deskWindow, useEngineStats, m_DeskOutputs.size() > 1 &&
++                              qEnvironmentVariableIntValue("DIRECTDESK_MONITOR_TABS") == 1)) useEngineStats = false;
+             for (int i = 0; i < m_DeskOutputs.size(); ++i) {
+                 const auto name = QStringLiteral("DirectDesk.Output.%1").arg(i + 1).toStdWString();
+                 SetPropW(deskWindow, name.c_str(), reinterpret_cast<HANDLE>(quintptr(m_DeskOutputs[i] + 1)));

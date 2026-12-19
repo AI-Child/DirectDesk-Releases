@@ -1,0 +1,13 @@
+diff --git a/app/backend/nvhttp.cpp b/app/backend/nvhttp.cpp
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -230,6 +230,9 @@
+                                        "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
+                                         "")+
+                                    "&localAudioPlayMode="+QString::number(localAudio ? 1 : 0)+
++                                   ((!isGfe && qEnvironmentVariableIntValue("DIRECTDESK_SESSION_UI") == 1 &&
++                                     (qEnvironmentVariableIntValue("DIRECTDESK_AUTO_FIELDS") & 2)) ?
++                                        "&directdeskAutoFps=1" : "")+
+                                    "&surroundAudioInfo="+QString::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration))+
+                                    "&remoteControllersBitmap="+QString::number(gamepadMask)+
+                                    "&gcmap="+QString::number(gamepadMask)+

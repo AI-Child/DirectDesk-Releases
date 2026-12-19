@@ -1,0 +1,92 @@
+--- a/src/platform/windows/windows_backend.cpp
++++ b/src/platform/windows/windows_backend.cpp
+@@ -1624,6 +1624,8 @@
+ 
+     class WindowsKeyboard final: public BackendKeyboard {
+     public:
++      explicit WindowsKeyboard(ULONG_PTR origin = 0): origin_(origin) {}
++
+       OperationStatus submit(const KeyboardEvent &event) override {
+         using enum ErrorCode;
+ 
+@@ -1633,6 +1635,7 @@
+ 
+         INPUT input {};
+         input.type = INPUT_KEYBOARD;
++        input.ki.dwExtraInfo = origin_;
+         input.ki.wVk = event.key_code;
+         if (event.scan_code != 0U) {
+           input.ki.wVk = 0;
+@@ -1700,6 +1703,7 @@
+         for (const auto character : wide_text) {
+           INPUT input {};
+           input.type = INPUT_KEYBOARD;
++          input.ki.dwExtraInfo = origin_;
+           input.ki.wScan = character;
+           input.ki.dwFlags = KEYEVENTF_UNICODE;
+           inputs.push_back(input);
+@@ -1707,6 +1711,7 @@
+         for (const auto character : wide_text) {
+           INPUT input {};
+           input.type = INPUT_KEYBOARD;
++          input.ki.dwExtraInfo = origin_;
+           input.ki.wScan = character;
+           input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+           inputs.push_back(input);
+@@ -1721,6 +1726,7 @@
+       }
+ 
+     private:
++      const ULONG_PTR origin_;
+       bool open_ = true;
+     };
+ 
+@@ -2144,6 +2150,8 @@
+ 
+     class WindowsMouse final: public BackendMouse {
+     public:
++      explicit WindowsMouse(ULONG_PTR origin = 0): origin_(origin) {}
++
+       OperationStatus submit(const MouseEvent &event) override {
+         using enum ErrorCode;
+ 
+@@ -2154,6 +2162,7 @@
+         INPUT input {};
+         input.type = INPUT_MOUSE;
+         auto &mouse = input.mi;
++        mouse.dwExtraInfo = origin_;
+ 
+         switch (event.kind) {
+           using enum MouseEventKind;
+@@ -2197,6 +2206,7 @@
+       }
+ 
+     private:
++      const ULONG_PTR origin_;
+       bool open_ = true;
+     };
+ 
+@@ -3041,6 +3051,11 @@
+           return {unsupported_profile_status("Windows keyboard backend requires a keyboard profile"), nullptr};
+         }
+ 
++        // Application-owned desktop input carries an origin through the Win32 message queue.
++        if (options.stable_id == "directdesk-desktop-keyboard") {
++          return {OperationStatus::success(), std::make_unique<WindowsKeyboard>(0x44444931UL)};
++        }
++
+         // A driver-backed HID keyboard is visible to Raw Input and requires
+         // the same machine license as every broker-created driver device.
+         // Preserve SendInput only when that licensed path is unavailable;
+@@ -3063,6 +3078,11 @@
+           return {unsupported_profile_status("Windows mouse backend requires a mouse profile"), nullptr};
+         }
+ 
++        // Application-owned desktop input carries an origin through the Win32 message queue.
++        if (options.stable_id == "directdesk-desktop-mouse") {
++          return {OperationStatus::success(), std::make_unique<WindowsMouse>(0x44444931UL)};
++        }
++
+         // A driver-backed HID mouse is visible to Raw Input and requires the
+         // same machine license as every broker-created driver device. Preserve
+         // the SendInput behavior only when that licensed path is unavailable;

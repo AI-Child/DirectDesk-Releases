@@ -1,0 +1,198 @@
+--- a/entry/src/main/ets/service/input/TouchInputHandler.ets
++++ b/entry/src/main/ets/service/input/TouchInputHandler.ets
+@@ -113,16 +113,21 @@
+ class NativeTrackpadSink implements TrackpadInputSink {
+   private native: NativeInputModule;
+ 
+-  constructor(native: NativeInputModule) {
++  private movePointer: (dx: number, dy: number) => boolean;
++  private beforeButton: (key: number, action: number) => boolean;
++  constructor(native: NativeInputModule, movePointer: (dx: number, dy: number) => boolean,
++    beforeButton: (key: number, action: number) => boolean) {
++    this.movePointer = movePointer;
++    this.beforeButton = beforeButton;
+     this.native = native;
+   }
+ 
+   sendMouseMove(deltaX: number, deltaY: number): void {
+-    this.native.sendMouseMove(deltaX, deltaY);
++    if (!this.movePointer(deltaX, deltaY)) this.native.sendMouseMove(deltaX, deltaY);
+   }
+ 
+   sendMouseButton(buttonEvent: number, mouseButton: number): void {
+-    this.native.sendMouseButton(buttonEvent, mouseButton);
++    if (this.beforeButton(mouseButton, buttonEvent)) this.native.sendMouseButton(buttonEvent, mouseButton);
+   }
+ 
+   sendMouseHighResScroll(scrollAmount: number): void {
+@@ -167,6 +172,9 @@
+ 
+   /** 触控板手势处理器（对齐 Android RelativeTouchContext） */
+   private trackpad: TrackpadGestureHandler;
++  moveDesktopPointer: (dx: number, dy: number) => boolean = () => false;
++  beforeDesktopButton: (key: number, action: number) => boolean = () => true;
++  showDesktopPosition: (x: number, y: number) => void = () => {};
+   /** 屏幕映射 DualSense 触控板（与普通鼠标触控板完全独立） */
+   private ds5Touchpad: Ds5TouchpadGestureHandler = new Ds5TouchpadGestureHandler();
+   /** 区域 DS5 模式的路由状态；一组手势只选择一次 owner。 */
+@@ -270,7 +278,8 @@
+       clickTimeThreshold: config?.clickTimeThreshold ?? TouchInputHandler.DEFAULT_CLICK_TIME_THRESHOLD,
+     };
+     this.trackpad = new TrackpadGestureHandler(
+-      new NativeTrackpadSink(this.nativeInput),
++      new NativeTrackpadSink(this.nativeInput, (dx, dy) => this.moveDesktopPointer(dx, dy),
++        (key, action) => this.beforeDesktopButton(key, action)),
+       new NativeTrackpadConfig(this.config.sensitivity!, 250, false),
+     );
+   }
+@@ -838,6 +847,7 @@
+     }
+     const x = Math.min(Math.max(posX, 0), this.mouseAreaWidth);
+     const y = Math.min(Math.max(posY, 0), this.mouseAreaHeight);
++    if (this.mouseAreaWidth > 0 && this.mouseAreaHeight > 0) this.showDesktopPosition(x / this.mouseAreaWidth, y / this.mouseAreaHeight);
+     this.nativeInput.sendMousePosition(
+       Math.floor(x), Math.floor(y),
+       Math.floor(this.mouseAreaWidth), Math.floor(this.mouseAreaHeight)
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -26,6 +26,7 @@
+ import { PerformanceOverlay } from '../components/PerformanceOverlay';
+ import { OptionPickerDialog, OptionPickerDialogConfig } from '../components/dialogs/OptionPickerDialog';
+ import { GameMenuDialog, GameMenuCallbacks } from '../components/dialogs/GameMenuDialog';
++import { DesktopMouseDock } from '../components/DesktopMouseDock';
+ import { SessionNetworkButton } from '../components/SessionNetworkButton';
+ import { StreamMenuManager } from '../components/StreamMenuManager';
+ import { StreamViewModel, TouchMode, StreamConnectionState } from '../viewmodel/StreamViewModel';
+@@ -325,6 +326,30 @@
+   private computerId: string = '';
+   private appId: number = 0;
+   private appName: string = '';
++  @State private desktopInput: boolean = false;
++  @State private pointerX: number = 0.5;
++  @State private pointerY: number = 0.5;
++  @State private pointerVisible: boolean = true;
++  private dockKeys: Set<number> = new Set<number>();
++  private positionDesktopPointer(): void {
++    // Normalized coordinates remain stable across video resizes and screen folds.
++    MoonBridge.sendMousePosition(Math.round(this.pointerX * 16383), Math.round(this.pointerY * 16383), 16384, 16384);
++  }
++  private dockButton(key: number, down: boolean): void {
++    if (down) {
++      if (this.dockKeys.has(key)) return;
++      this.dockKeys.add(key);
++      this.positionDesktopPointer();
++    } else if (!this.dockKeys.delete(key)) return;
++    MoonBridge.sendMouseButton(down ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, key);
++  }
++  private releaseDockKeys(): void {
++    this.dockKeys.forEach((key: number) => { MoonBridge.sendMouseButton(BUTTON_ACTION_RELEASE, key); });
++    this.dockKeys.clear();
++  }
++  private desktopMode(): boolean {
++    return this.desktopInput && (this.viewModel.touchMode === TouchMode.TRACKPAD || this.viewModel.touchMode === TouchMode.MOUSE);
++  }
+   private displayGuid: string = '';
+   private useVdd: boolean = false;
+   private cmdList: SuperCmd[] = [];  // 超级指令列表
+@@ -346,6 +371,24 @@
+       this.computerId = params.computerId;
+       this.appId = params.appId;
+       this.appName = params.appName || '';
++      this.desktopInput = /^(desktop|directdesk desktop|桌面|远程桌面)$/i.test(this.appName.trim());
++      this.touchInputHandler.moveDesktopPointer = (dx: number, dy: number): boolean => {
++        if (!this.desktopMode()) return false;
++        this.pointerX = Math.max(0, Math.min(1, this.pointerX + dx / Math.max(1, this.getXComponentWidthVp())));
++        this.pointerY = Math.max(0, Math.min(1, this.pointerY + dy / Math.max(1, this.getXComponentHeightVp())));
++        this.pointerVisible = true;
++        this.positionDesktopPointer();
++        return true;
++      };
++      this.touchInputHandler.beforeDesktopButton = (key: number, action: number): boolean => {
++        if (!this.desktopMode()) return true;
++        if (this.dockKeys.has(key)) return false;
++        if (action === BUTTON_ACTION_PRESS) this.positionDesktopPointer();
++        return true;
++      };
++      this.touchInputHandler.showDesktopPosition = (x: number, y: number): void => {
++        if (this.desktopMode()) { this.pointerX = x; this.pointerY = y; this.pointerVisible = true; }
++      };
+       this.displayGuid = params.displayGuid || '';
+       this.useVdd = params.useVdd || false;
+       // 连接中遮罩背景（应用海报），让等待首帧时有视觉锚点
+@@ -394,6 +437,7 @@
+     this.windowManager.setOnWindowSizeChanged(() => this.recalculateXComponentSize());
+     this.windowManager.setOnWindowFocusChanged((focused: boolean) => {
+       this.streamWindowFocused = focused;
++      if (!focused) this.releaseDockKeys();
+       if (!this.viewModel.isConnected) return;
+       if (!focused) {
+         // 失焦（Alt+Tab 切走 / 弹系统对话框）：释放所有按键，
+@@ -1428,6 +1472,10 @@
+       return;
+     }
+ 
++    if (this.desktopMode() && this.videoViewportWidthVp > 0) {
++      this.releaseDockKeys();
++      this.touchInputHandler.cancelActiveInput();
++    }
+     this.videoViewportWidthVp = width;
+     this.videoViewportHeightVp = height;
+     await this.recalculateXComponentSize();
+@@ -2816,6 +2864,7 @@
+    * 设置触摸模式
+    */
+   setTouchMode(mode: string): void {
++    this.releaseDockKeys();
+     const nextMode = mode as TouchMode;
+     if (nextMode === TouchMode.DS5_TOUCHPAD_ZONE && this.viewModel.isConnected &&
+       !this.viewModel.isDs5TouchpadSupported()) {
+@@ -2927,6 +2976,7 @@
+           })
+           .onMouse((event: MouseEvent) => {
+             // 物理鼠标事件处理 → 委托给输入处理器
++            if (this.desktopInput) this.pointerVisible = false;
+             this.inputHandler.handleMouseEvent(event, this.getUIContext().vp2px(1));
+           })
+           .onAxisEvent((event: AxisEvent) => {
+@@ -2952,6 +3002,16 @@
+               this.inputHandler.updateXComponentScreenPosition(screenX, screenY);
+             }
+           })
++        if (this.viewModel.isConnected && this.desktopMode() && this.pointerVisible) {
++          Stack({alignContent:Alignment.TopStart}) {
++            Image($r('app.media.desktop_cursor')).width(22).height(26).objectFit(ImageFit.Contain)
++              .scale({x:this.pointerX > 0.92 ? -1 : 1, y:this.pointerY > 0.9 ? -1 : 1, centerX:0, centerY:0})
++              .position({x:(this.pointerX * 100).toString()+'%', y:(this.pointerY * 100).toString()+'%'})
++              .id('desktopFingerCursor')
++          }.width(this.xComponentWidth).height(this.xComponentHeight)
++            .offset({x:this.xComponentOffsetX,y:this.xComponentOffsetY}).clip(true)
++            .hitTestBehavior(HitTestMode.None)
++        }
+       }
+       .width('100%')
+       .height('100%')
+@@ -3107,6 +3167,24 @@
+ 
+       if (this.viewModel.isConnected && !this.customKeyEditMode && !this.showKeyboardPanel &&
+         !this.showVirtualKeyboard && !this.showStreamReport && !this.menuMouseSuspended) {
++        if (this.desktopInput && this.streamWindowFocused) {
++          DesktopMouseDock({
++            trackpad:this.viewModel.touchMode === TouchMode.TRACKPAD,
++            compact:this.viewModel.displayInfo.screenWidth < 380,
++            side:this.xComponentAlignment === Alignment.Center &&
++              (this.viewModel.displayInfo.screenWidth - this.getXComponentWidthVp()) / 2 >= 72 &&
++              this.viewModel.displayInfo.screenHeight >= 255 && this.xComponentOffsetX === 0 && this.videoScale === 1,
++            switchMode:(pad: boolean) => {
++              this.pointerVisible = true;
++              this.isTouchOverrideEnabled = false;
++              if (this.viewModel.showController) this.touchPassthrough = true;
++              this.panZoomHandler.cancelActiveGesture();
++              this.setTouchMode(pad ? TouchMode.TRACKPAD : TouchMode.MOUSE);
++            },
++            button:(key: number, down: boolean) => { this.dockButton(key, down); },
++            scroll:(units: number) => { this.positionDesktopPointer(); MoonBridge.sendMouseHighResScroll(units); }
++          })
++        }
+         SessionNetworkButton({
+           viewportHeight: this.viewModel.displayInfo.screenHeight,
+           readLatency: (): number => this.viewModel.getSession()?.getStats().networkLatency ?? 0,

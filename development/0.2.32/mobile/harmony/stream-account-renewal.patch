@@ -1,0 +1,37 @@
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -55,7 +55,8 @@
+ } from '../service/streaming/MoonBridge';
+ import { SuperCmd, NvHttp } from '../service/streaming/NvHttp';
+ import {
+-  canSendDesktopFile, cancelDesktopFile, DesktopStreamPath, pollDesktopFile, readDesktopStreamPath, restorePhoneDesktop, selectAndSendDesktopFile
++  canSendDesktopFile, cancelDesktopFile, DesktopStreamPath, keepDesktopAuthorization, pollDesktopFile,
++  readDesktopStreamPath, restorePhoneDesktop, selectAndSendDesktopFile
+ } from '../service/network/PhoneNetwork';
+ import { VirtualKey, KeyAction, sendShortcutKeys } from '../service/customkey/CustomKeyTypes';
+ import { pointer } from '@kit.InputKit';
+@@ -336,6 +337,7 @@
+   private sendingFileEndpoint = '';
+   private inboundFileTimer = -1;
+   private checkingInboundFile = false;
++  private stopAccountRenewal?: () => void;
+   @State private toolsVerticalFraction: number = 0.42;
+   @State private pointerX: number = 0.5;
+   @State private pointerY: number = 0.5;
+@@ -382,6 +384,7 @@
+     const params = AppNav.topParams<StreamPageParams>();
+     if (params) {
+       this.computerId = params.computerId;
++      this.stopAccountRenewal = keepDesktopAuthorization(this.context, this.desktopFileEndpoint());
+       this.appId = params.appId;
+       this.appName = params.appName || '';
+       this.desktopInput = /^(desktop|directdesk desktop|桌面|远程桌面)$/i.test(this.appName.trim());
+@@ -973,6 +976,8 @@
+   }
+ 
+   aboutToDisappear(): void {
++    this.stopAccountRenewal?.();
++    this.stopAccountRenewal = undefined;
+     clearInterval(this.inboundFileTimer);
+     if (this.sendingFileEndpoint) cancelDesktopFile(this.sendingFileEndpoint);
+     Logger.info('StreamPage', 'StreamPage aboutToDisappear - cleaning up');

@@ -1,0 +1,493 @@
+--- a/entry/src/main/ets/pages/PcListPageV2.ets
++++ b/entry/src/main/ets/pages/PcListPageV2.ets
+@@ -499,7 +499,7 @@
+     NavDestination() {
+     Stack() {
+       // 背景图层
+-      BackgroundImage({ imageUrl: this.backgroundImageUrl, imageOpacity: 0.7 })
++      Column().width('100%').height('100%').linearGradient({ angle: 152, colors: [['#F0F6FC',0],['#CFDFEF',1]] })
+ 
+       // 主内容
+       Column() {
+@@ -519,6 +519,7 @@
+           qrMenuOpen: $qrMenuOpen,
+           screenWidth: this.screenWidth,
+           scanSupported: this.canScanQrCode,
++          showLan: () => { this.localDevices = true; },
+           scanOther: () => { this.scanAndImportKeys(true); },
+           openPeer: async (peer: PhonePeer, active: () => boolean): Promise<boolean> => {
+             if (!this.actions || !active()) return false;
+@@ -552,9 +553,9 @@
+           }.layoutWeight(1).width('100%')
+           if (!this.isInitializing && this.viewModel.computers.length > 0) { this.BottomBar() }
+         }
+-        if (!this.qrMenuOpen) {
++        if (this.localDevices && !this.qrMenuOpen) {
+           Row({ space: 14 }) {
+-            Button(this.localDevices ? '返回账号设备' : '局域网设备')
++            Button('返回账号设备')
+               .buttonStyle(ButtonStyleMode.TEXTUAL)
+               .onClick(() => { this.localDevices = !this.localDevices; })
+             if (this.localDevices && this.canScanQrCode) {
+--- a/entry/src/main/ets/components/PcListTitleBar.ets
++++ b/entry/src/main/ets/components/PcListTitleBar.ets
+@@ -50,15 +50,15 @@
+   @Builder
+   iconButton(image: Resource, label: string, id: string, action: () => void) {
+     Button({ type: ButtonType.Normal, stateEffect: true }) {
+-      Image(image).width(22).height(22).fillColor(AppColors.TextPrimary)
+-    }.width(44).height(44).borderRadius(10).padding(0).backgroundColor(AppColors.Surface)
++      Image(image).width(22).height(22).fillColor('#17344F')
++    }.width(44).height(44).borderRadius(10).padding(0).backgroundColor(Color.White)
+     .accessibilityText(label).id(id).onClick(action)
+   }
+ 
+   build() {
+     Column({ space: 10 }) {
+       Stack({ alignContent: Alignment.Center }) {
+-        Text('我的设备').fontSize(22).fontWeight(FontWeight.Bold).fontColor(AppColors.TextPrimary)
++        Text('我的设备').fontSize(22).fontWeight(FontWeight.Bold).fontColor('#17344F')
+           .width('calc(100% - 188vp)').textAlign(TextAlign.Center).maxLines(1)
+           .minFontSize(15).maxFontSize(22).id('phoneHomeTitle')
+         Row({ space: 4 }) {
+@@ -69,6 +69,6 @@
+         }.width('100%')
+       }.width('100%').height(48)
+       PhoneUpdateButton({ compact: true, deviceStatus: this.config.totalCount > 0 ? this.config.onlineCount + ' 在线 / ' + this.config.totalCount + ' 台设备' : '' })
+-    }.width('100%').backgroundColor(AppColors.Background).padding({ left: 16, right: 16, top: this.topSafeHeight, bottom: 12 })
++    }.width('100%').backgroundColor(Color.Transparent).padding({ left: 16, right: 16, top: this.topSafeHeight, bottom: 12 })
+   }
+ }
+--- a/entry/src/main/ets/components/BackgroundImage.ets
++++ b/entry/src/main/ets/components/BackgroundImage.ets
+@@ -30,46 +30,6 @@
+   imageOpacity?: number;
+   enableLongPressSave?: boolean;
+ }
+-
+-// 像素地图中单个 tile
+-interface PixelTile {
+-  ch: string;        // 'V'山岩 / '+'草木
+-  color: string;
+-}
+-
+-// 复古像素风地图色板（6 种地形）
+-const TILE_PALETTE: PixelTile[] = [
+-  { ch: '+', color: 'rgba(143, 203, 107, 0.85)' },  // 草绿 - 平原
+-  { ch: '+', color: 'rgba(229, 199, 107, 0.85)' },  // 沙黄 - 沙漠
+-  { ch: 'V', color: 'rgba(168, 116, 74,  0.90)' },  // 山棕 - 山岩
+-  { ch: 'V', color: 'rgba(91,  168, 216, 0.85)' },  // 水蓝 - 海洋
+-  { ch: '+', color: 'rgba(220, 110, 150, 0.80)' },  // 花粉 - 花田
+-  { ch: 'V', color: 'rgba(156, 107, 198, 0.85)' }   // 山紫 - 魔法地
+-];
+-
+-// 28x42 高密度像素地图
+-const PIXEL_MAP_COLS = 28;
+-const PIXEL_MAP_ROWS = 42;
+-const PIXEL_TILES: PixelTile[] = (() => {
+-  const arr: PixelTile[] = [];
+-  for (let r = 0; r < PIXEL_MAP_ROWS; r++) {
+-    for (let c = 0; c < PIXEL_MAP_COLS; c++) {
+-      const h = (r * 7 + c * 13 + r * c * 3 + (r * r + c * c) % 11) % TILE_PALETTE.length;
+-      // 二级哈希：用于生成随机斝驳（碳化黑点 / 褐色亮点 / 缺失空位）
+-      const h2 = (r * 31 + c * 17 + (r ^ c) * 5 + r * c * c) % 25;
+-      let tile = TILE_PALETTE[h];
+-      if (h2 === 1) {
+-        tile = { ch: tile.ch, color: 'rgba(40, 30, 25, 0.90)' };       // 黑斝 - 碳化/烧焦
+-      } else if (h2 === 7) {
+-        tile = { ch: tile.ch, color: 'rgba(245, 235, 210, 0.50)' };    // 亮斝 - 褐色/反光
+-      } else if (h2 === 13) {
+-        tile = { ch: '', color: '' };                                  // 缺失 - 背景透出
+-      }
+-      arr.push(tile);
+-    }
+-  }
+-  return arr;
+-})();
+ 
+ @Component
+ export struct BackgroundImage {
+@@ -126,29 +86,6 @@
+         .width('100%')
+         .height('100%')
+         .backgroundColor(AppColors.Background)
+-
+-      // 默认装饰层：使用 V 和 + 两个字符摆出复古像素风游戏地图
+-      // 28x42 高密度网格，主色板 6 色地形（草绿/沙黄/山棕/水蓝/花粉/魔法紫）
+-      // 加随机斝驳：~4% 黑斝 / ~4% 亮斝 / ~4% 缺失，仿复古地图的年代感
+-      Grid() {
+-        ForEach(PIXEL_TILES, (tile: PixelTile, index: number) => {
+-          GridItem() {
+-            if (tile.ch !== '') {
+-              Text(tile.ch)
+-                .fontSize(12)
+-                .fontWeight(FontWeight.Bold)
+-                .fontFamily('HarmonyOS Mono')
+-                .fontColor(tile.color)
+-            }
+-          }
+-        }, (tile: PixelTile, index: number) => `t${index}`)
+-      }
+-      .columnsTemplate('repeat(' + PIXEL_MAP_COLS + ', 1fr)')
+-      .rowsTemplate('repeat(' + PIXEL_MAP_ROWS + ', 1fr)')
+-      .width('100%')
+-      .height('100%')
+-      .opacity(this.imageLoaded ? 0 : 0.55)
+-      .animation({ duration: 600, curve: Curve.EaseOut })
+ 
+       // 网络图片背景 - 带淡入过渡效果（加载完成后会淡入覆盖装饰层）
+       if (this.imageUrl && this.imageUrl.length > 0) {
+--- a/entry/src/main/ets/components/dialogs/PcListDialogs.ets
++++ b/entry/src/main/ets/components/dialogs/PcListDialogs.ets
+@@ -16,13 +16,10 @@
+  * - 关于对话框
+  */
+ import { common, bundleManager, Want } from '@kit.AbilityKit';
+-import { pasteboard } from '@kit.BasicServicesKit';
++import { projectUrl, feedbackUrl } from '../../common/ProductInfo';
+ import { AppColors, AppSizes, AppSpacing, AppAnimation } from '../../common/Theme';
+ import { UI } from '../../common/UI';
+ import { ToastQueue } from '../../utils/ToastQueue';
+-
+-const GITHUB_URL = 'https://github.com/AlkaidLab/moonlight-harmony';
+-const QQ_GROUP_NUMBER = '103206957';
+ 
+ /**
+  * PIN 码对话框
+@@ -135,13 +132,13 @@
+           .fontColor(AppColors.TextSecondary)
+           .margin({ bottom: AppSpacing.Large })
+ 
+-        Text('远程桌面 · 串流组件基于 Moonlight')
++        Text('鸿蒙远程桌面客户端 · 查看并连接你的电脑')
+           .fontSize(AppSizes.FontBody)
+           .fontColor(AppColors.TextSecondary)
+           .textAlign(TextAlign.Center)
+           .margin({ bottom: AppSpacing.Small })
+ 
+-        Text('支持 NVIDIA GeForce Experience 和 Sunshine')
++        Text('AI-Child / DirectDesk-Releases')
+           .fontSize(AppSizes.FontCaption)
+           .fontColor(AppColors.TextTertiary)
+           .textAlign(TextAlign.Center)
+@@ -149,24 +146,24 @@
+ 
+         // 按钮组
+         Row() {
+-          Button('DirectDesk 发布页')
++          Button('项目仓库')
+             .height(40)
+             .fontSize(AppSizes.FontBody)
+             .fontColor(Color.White)
+             .backgroundColor('#24292e')
+             .borderRadius(AppSizes.RadiusMedium)
+             .layoutWeight(1)
+-            .onClick(() => { AboutDialogView.openUrl('https://github.com/AI-Child/DirectDesk-Releases/releases'); })
+-
+-          Button('复制QQ群号')
++            .onClick(() => { AboutDialogView.openUrl(projectUrl); })
++
++          Button('反馈与建议')
+             .height(40)
+             .fontSize(AppSizes.FontBody)
+             .fontColor(Color.White)
+-            .backgroundColor('#12B7F5')
++            .backgroundColor('#245E96')
+             .borderRadius(AppSizes.RadiusMedium)
+             .layoutWeight(1)
+             .margin({ left: AppSpacing.Medium })
+-            .onClick(() => { AboutDialogView.copyQQGroupNumber(); })
++            .onClick(() => { AboutDialogView.openUrl(feedbackUrl); })
+         }
+         .width('100%')
+         .margin({ bottom: AppSpacing.Medium })
+@@ -205,20 +202,10 @@
+       // getContext 已废弃；静态方法内无法用 this.getUIContext()，改用全局 UIContext 载体
+       const context = UI.get().getHostContext() as common.UIAbilityContext;
+       const want: Want = { action: 'ohos.want.action.viewData', uri: url };
+-      context.startAbility(want);
++      context.startAbility(want).catch(() => { ToastQueue.show({ message: '无法打开链接' }); });
+     } catch (_e) {
+       ToastQueue.show({ message: '无法打开链接' });
+     }
+   }
+ 
+-  static copyQQGroupNumber(): void {
+-    try {
+-      const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, QQ_GROUP_NUMBER);
+-      pasteboard.getSystemPasteboard().setDataSync(pasteData);
+-      ToastQueue.show({ message: `群号 ${QQ_GROUP_NUMBER} 已复制，请在 QQ 中搜索加入` });
+-    } catch (_e) {
+-      // 复制失败降级提示，便于用户手动记录群号
+-      ToastQueue.show({ message: `复制失败，请手动记录群号 ${QQ_GROUP_NUMBER}` });
+-    }
+-  }
+ }
+--- a/entry/src/main/ets/pages/SettingsPageV2.ets
++++ b/entry/src/main/ets/pages/SettingsPageV2.ets
+@@ -1,3 +1,4 @@
++import { projectUrl, feedbackUrl, directDeskPrivacy } from '../common/ProductInfo';
+ /*
+  * Moonlight for HarmonyOS
+  * Copyright (C) 2024-2025 Moonlight/AlkaidLab
+@@ -2627,6 +2628,38 @@
+                 }
+               },
+               {
++                title: 'DirectDesk 项目仓库',
++                subtitle: 'github.com/AI-Child/DirectDesk-Releases',
++                type: 'action',
++                action: () => {
++                  this.openUrl(projectUrl);
++                }
++              },
++              {
++                title: '更新日志',
++                subtitle: '查看 DirectDesk 鸿蒙客户端的版本记录',
++                type: 'action',
++                action: () => {
++                  this.showChangelog();
++                }
++              },
++              {
++                title: '反馈与建议',
++                subtitle: '向 DirectDesk 提交问题或建议',
++                type: 'action',
++                action: () => {
++                  this.openUrl(feedbackUrl);
++                }
++              },
++              {
++                title: '隐私政策',
++                subtitle: '查看数据收集和使用说明',
++                type: 'action',
++                action: () => {
++                  this.showPrivacyPolicy();
++                }
++              },
++              {
+                 title: '上次串流诊断',
+                 subtitle: '复制最近一次串流的帧率与 PTS 调度数据',
+                 type: 'action',
+@@ -2635,19 +2668,11 @@
+                 }
+               },
+               {
+-                title: '更新日志',
+-                subtitle: '查看版本更新历史',
++                title: '开源库说明',
++                subtitle: '查看使用的开源库及许可证',
+                 type: 'action',
+                 action: () => {
+-                  this.showChangelog();
+-                }
+-              },
+-              {
+-                title: '开源项目',
+-                subtitle: 'github.com/AlkaidLab/moonlight-harmony',
+-                type: 'action',
+-                action: () => {
+-                  this.openUrl('https://github.com/AlkaidLab/moonlight-harmony');
++                  this.showOpenSourceLicenses();
+                 }
+               },
+               {
+@@ -2656,30 +2681,6 @@
+                 type: 'action',
+                 action: () => {
+                   this.openUrl('https://github.com/qiin2333/foundation-sunshine');
+-                }
+-              },
+-              {
+-                title: '反馈与建议',
+-                subtitle: '在 GitHub Issues 提交问题或建议',
+-                type: 'action',
+-                action: () => {
+-                  this.openUrl('https://github.com/AlkaidLab/moonlight-harmony/issues/new');
+-                }
+-              },
+-              {
+-                title: '开源库说明',
+-                subtitle: '查看使用的开源库及许可证',
+-                type: 'action',
+-                action: () => {
+-                  this.showOpenSourceLicenses();
+-                }
+-              },
+-              {
+-                title: '隐私政策',
+-                subtitle: '查看数据收集和使用说明',
+-                type: 'action',
+-                action: () => {
+-                  this.showPrivacyPolicy();
+                 }
+               }
+             ]
+@@ -4620,7 +4621,7 @@
+       .padding({ left: 20, right: 20, top: 20, bottom: 12 })
+ 
+       // 说明文字
+-      Text('本应用基于 Moonlight 开源项目开发，遵循 GPLv3 协议。以下是使用的开源库：')
++      Text('DirectDesk 负责账号设备、连接入口及应用更新。以下列出本客户端与所用开源组件。')
+         .fontSize(14)
+         .fontColor(AppColors.TextSecondary)
+         .padding({ left: 20, right: 20, bottom: 12 })
+@@ -4652,7 +4653,10 @@
+                 .width('100%')
+ 
+               if (lib.url.length > 0) {
+-                Text(lib.url)
++                Text(lib.url).onClick(() => {
++                  const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
++                  ctx.openLink(lib.url).catch(() => { ToastQueue.show({message:'无法打开仓库链接'}); });
++                })
+                   .fontSize(12)
+                   .fontColor(AppColors.TextTertiary)
+                   .width('100%')
+@@ -4671,7 +4675,7 @@
+       .scrollBar(BarState.Off)
+ 
+       // 底部说明
+-      Text('完整的开源库说明请查看项目仓库中的 OPEN_SOURCE_LICENSES.md')
++      Text('组件版权和许可文本随对应版本源码分发。')
+         .fontSize(12)
+         .fontColor(AppColors.TextTertiary)
+         .padding(20)
+@@ -4695,28 +4699,7 @@
+   controller: CustomDialogController;
+ 
+   // 隐私政策章节
+-  private sections: PrivacySection[] = [
+-    { 
+-      title: '数据收集', 
+-      content: '本应用不会主动收集、存储或传输任何用户的个人身份信息。所有配置数据（如服务器地址、偏好设置）仅存储在您的设备本地。若您主动使用 GitHub Star 验证开发者模式，仅会本地保存验证状态和 GitHub 登录名。'
+-    } as PrivacySection,
+-    { 
+-      title: '网络通信', 
+-      content: '应用主要在您的本地网络内与电脑建立连接，用于传输游戏音视频流和输入指令。仅当您主动使用开发者模式的 GitHub Star 验证时，应用会连接 GitHub OAuth 与 GitHub API。'
+-    } as PrivacySection,
+-    { 
+-      title: '权限使用', 
+-      content: '• 网络权限：建立与电脑的连接\n• 麦克风：语音聊天功能（可选）\n• 振动：手柄振动反馈\n• 传感器：体感控制功能（可选）'
+-    } as PrivacySection,
+-    { 
+-      title: '第三方服务', 
+-      content: '本应用不集成任何第三方分析或广告服务。GitHub OAuth Device Flow 和 GitHub API 仅用于可选的开发者模式 Star 验证，不参与游戏串流核心功能。'
+-    } as PrivacySection,
+-    { 
+-      title: '开源合规', 
+-      content: '本应用基于 Moonlight 项目开发，遵循 GPLv3 开源协议。源代码可在 GitHub 获取。'
+-    } as PrivacySection
+-  ];
++  private sections: PrivacySection[] = directDeskPrivacy;
+ 
+   build() {
+     Column() {
+@@ -4738,7 +4721,7 @@
+       .padding({ left: 20, right: 20, top: 20, bottom: 12 })
+ 
+       // 概述
+-      Text('Moonlight V+ 尊重并保护您的隐私。以下是我们的隐私政策摘要：')
++      Text('DirectDesk 鸿蒙客户端的数据使用说明')
+         .fontSize(14)
+         .fontColor(AppColors.TextSecondary)
+         .padding({ left: 20, right: 20, bottom: 12 })
+@@ -4774,7 +4757,7 @@
+       .scrollBar(BarState.Off)
+ 
+       // 底部说明
+-      Text('完整隐私政策请查看项目仓库中的 PRIVACY_POLICY.md\n最后更新：2025年1月')
++      Text('更新于 2026 年 12 月 5 日 · 可通过 DirectDesk 反馈入口联系我们。')
+         .fontSize(12)
+         .fontColor(AppColors.TextTertiary)
+         .padding(20)
+--- a/entry/src/main/ets/pages/Index.ets
++++ b/entry/src/main/ets/pages/Index.ets
+@@ -1,3 +1,4 @@
++import { directDeskPrivacy } from '../common/ProductInfo';
+ /*
+  * Moonlight for HarmonyOS
+  * Copyright (C) 2024-2025 Moonlight/AlkaidLab
+@@ -49,39 +50,7 @@
+   private hasNavigatedToMain: boolean = false;
+ 
+   /** 隐私政策章节内容 */
+-  private privacySections: PrivacySection[] = [
+-    {
+-      title: '1. 数据收集与存储',
+-      content: '本应用不会主动收集、存储或传输任何用户的个人身份信息。' +
+-        '所有配置数据（如服务器地址、偏好设置、配对密钥）仅存储在您的设备本地。'
+-    } as PrivacySection,
+-    {
+-      title: '2. 设备信息',
+-      content: '本应用会读取设备型号名称（如 "HUAWEI Mate 60 Pro"）用于串流协议握手时标识客户端。' +
+-        '此信息仅在局域网内与您的电脑通信时使用，不会上传至任何互联网服务器。\n' +
+-        '本应用会在设备本地生成并保存一个随机标识符用于配对协议，该标识符不与任何个人身份信息关联。'
+-    } as PrivacySection,
+-    {
+-      title: '3. 网络通信',
+-      content: '• 应用仅在您的本地网络内与电脑建立连接，传输游戏音视频流和输入指令\n' +
+-        '• 使用 mDNS 协议在局域网内自动发现运行 GameStream/Sunshine 的电脑\n' +
+-        '• 仅当您主动使用开发者模式的 GitHub Star 验证时，应用会连接 GitHub OAuth 与 GitHub API'
+-    } as PrivacySection,
+-    {
+-      title: '4. 权限使用',
+-      content: '• 网络权限：与电脑建立连接，传输游戏流\n' +
+-        '• 网络信息：检测网络连接状态，优化串流质量\n' +
+-        '• 振动：支持操作反馈'
+-    } as PrivacySection,
+-    {
+-      title: '5. 第三方服务',
+-      content: '本应用不集成任何第三方分析、广告或数据追踪服务。GitHub OAuth Device Flow 和 GitHub API 仅用于可选的开发者模式 Star 验证。'
+-    } as PrivacySection,
+-    {
+-      title: '6. 开源合规',
+-      content: '本应用基于 Moonlight 项目开发，遵循 GPLv3 开源协议。源代码可在 GitHub 获取。'
+-    } as PrivacySection
+-  ];
++  private privacySections: PrivacySection[] = directDeskPrivacy;
+ 
+   aboutToAppear(): void {
+     this.checkPrivacyConsent();
+@@ -291,7 +260,7 @@
+               })
+ 
+               // 底部补充说明
+-              Text('完整隐私政策请查看项目仓库中的 PRIVACY_POLICY.md')
++              Text('可在设置的「关于 → 隐私政策」中再次查阅。')
+                 .fontSize(12)
+                 .fontColor(AppColors.TextTertiary)
+                 .width('100%')
+--- a/entry/src/main/resources/rawfile/open_source_libraries.json
++++ b/entry/src/main/resources/rawfile/open_source_libraries.json
+@@ -1,6 +1,30 @@
+ {
+   "schemaVersion": 1,
+   "libraries": [
++    {
++      "name": "DirectDesk",
++      "license": "项目发布及对应源码",
++      "licenseType": "项目发布及对应源码",
++      "desc": "设备发现、账号界面和版本更新，由 DirectDesk 项目维护。",
++      "url": "https://github.com/AI-Child/DirectDesk-Releases",
++      "showInAbout": true
++    },
++    {
++      "name": "Moonlight for HarmonyOS",
++      "license": "GPLv3",
++      "licenseType": "GPLv3",
++      "desc": "AlkaidLab 和贡献者提供的鸿蒙 Moonlight 客户端。",
++      "url": "https://github.com/AlkaidLab/moonlight-harmony",
++      "showInAbout": true
++    },
++    {
++      "name": "NetBird",
++      "license": "分组件许可",
++      "licenseType": "分组件许可",
++      "desc": "NetBird GmbH 与贡献者提供的组网组件。客户端主体采用 BSD-3-Clause，仓库的部分服务目录采用 AGPLv3。",
++      "url": "https://github.com/netbirdio/netbird",
++      "showInAbout": true
++    },
+     {
+       "name": "Moonlight",
+       "license": "GPLv3",

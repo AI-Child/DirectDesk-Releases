@@ -1,0 +1,78 @@
+diff --git a/src/video.cpp b/src/video.cpp
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -3189,35 +3189,39 @@
+ 
+     // Test HDR and YUV444 support
+     {
+       auto test_yuv444 = [&](auto &flag_map, auto video_format) {
++        if (!flag_map[encoder_t::PASSED] || !(encoder.flags & YUV444_SUPPORT)) {
++          flag_map[encoder_t::YUV444] = false;
++          return;
++        }
++
+         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 1, video_format, 0, 1, 0};
+ 
+         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
+         if (!disp) {
+           return;
+         }
+-        if (!flag_map[encoder_t::PASSED]) {
+-          return;
+-        }
+ 
+         auto encoder_codec_name = encoder.codec_from_config(config).name;
+ 
+-        if ((encoder.flags & YUV444_SUPPORT) && disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
++        if (disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
+           flag_map[encoder_t::YUV444] = true;
+         } else {
+           flag_map[encoder_t::YUV444] = false;
+         }
+       };
+ 
+       auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
++        if (!flag_map[encoder_t::PASSED]) {
++          flag_map[encoder_t::DYNAMIC_RANGE] = false;
++          return;
++        }
++
+         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0, 0};
+ 
+         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
+         if (!disp) {
+-          return;
+-        }
+-        if (!flag_map[encoder_t::PASSED]) {
+           return;
+         }
+ 
+         auto encoder_codec_name = encoder.codec_from_config(config).name;
+@@ -3229,21 +3233,23 @@
+         }
+       };
+ 
+       auto test_yuv444_hdr = [&](auto &flag_map, auto video_format) {
++        if (!flag_map[encoder_t::PASSED] || !(encoder.flags & YUV444_SUPPORT)) {
++          flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = false;
++          return;
++        }
++
+         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 1, 0};
+ 
+         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
+         if (!disp) {
+           return;
+         }
+-        if (!flag_map[encoder_t::PASSED]) {
+-          return;
+-        }
+ 
+         auto encoder_codec_name = encoder.codec_from_config(config).name;
+ 
+-        if ((encoder.flags & YUV444_SUPPORT) && disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
++        if (disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
+           flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = true;
+         } else {
+           flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = false;
+         }
