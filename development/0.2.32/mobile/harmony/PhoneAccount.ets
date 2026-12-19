@@ -158,10 +158,14 @@ export async function renewPhoneSession(old:PhoneSession):Promise<PhoneSession> 
   const body: RefreshBody = { refresh_token: old.refresh };
   const res = native ? await request(issuer + '/token?grant_type=refresh_token', JSON.stringify(body), '', true) :
     await request(issuer+'/oauth/token','grant_type=refresh_token&client_id='+clientId+'&refresh_token='+encodeURIComponent(old.refresh));
-  if (res.status===400 || res.status===401) {
-    const d=JSON.parse(res.body) as TokenReply;
-    const denied = ['refresh_token_not_found', 'refresh_token_already_used', 'session_not_found', 'session_expired'];
-    if (d.error==='invalid_grant' || d.error==='access_denied' || (native && denied.includes(d.error_code || ''))) {
+  if (res.status===400 || res.status===401 || (native && (res.status===403 || res.status===422))) {
+    let d:TokenReply;
+    try { d=JSON.parse(res.body) as TokenReply; }
+    catch { throw new Error('续期服务暂时不可用。'); }
+    const denied = ['refresh_token_not_found', 'refresh_token_already_used', 'session_not_found', 'session_expired',
+      'user_banned', 'user_not_found'];
+    if (d && (native && d.error_code ? denied.includes(d.error_code) :
+      d.error==='invalid_grant' || d.error==='access_denied')) {
       throw new Error('本机账号需要重新验证。');
     }
   }

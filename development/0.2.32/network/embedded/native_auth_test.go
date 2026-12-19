@@ -196,6 +196,36 @@ func TestNativeSameOriginSessionRedirectRejected(t *testing.T) {
 	}
 }
 
+func TestSupabaseRefreshRejectionRequiresIssuerEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   error
+	}{
+		{401, "gateway", errNativeUnavailable},
+		{403, "<html>network policy</html>", errNativeUnavailable},
+		{400, `{"error_code":"unexpected_failure"}`, errNativeUnavailable},
+		{409, `{"error":"invalid_grant"}`, errNativeUnavailable},
+		{429, `{"error_code":"session_expired"}`, errNativeUnavailable},
+		{400, `{"error":"invalid_grant"}`, errNativeExpired},
+		{401, `{"error_code":"refresh_token_not_found"}`, errNativeExpired},
+		{400, `{"error_code":"refresh_token_already_used"}`, errNativeExpired},
+		{403, `{"error_code":"session_not_found"}`, errNativeExpired},
+		{422, `{"error_code":"session_expired"}`, errNativeExpired},
+		{403, `{"error_code":"user_banned"}`, errNativeExpired},
+	} {
+		d := fixtureNativeDeployment(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, tc.body)
+		}))
+		d.publishableKey = "sb_publishable_test"
+		g, err := d.Refresh(t.Context(), fixtureNativeSession)
+		if g != (nativeGrant{}) || !errors.Is(err, tc.want) {
+			t.Errorf("refresh status %d: %v; want %v", tc.status, err, tc.want)
+		}
+	}
+}
+
 func TestNativeExpiredSessionAndErrorPrivacy(t *testing.T) {
 	for _, test := range []struct {
 		name     string

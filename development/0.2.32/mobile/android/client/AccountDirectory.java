@@ -180,13 +180,16 @@ final class AccountDirectory {
         Reply reply = nativeLogin ? request(ISSUER + "/token?grant_type=refresh_token",
                 new JSONObject().put("refresh_token", current.refresh).toString(), null, true) :
                 request(ISSUER + "/oauth/token", CLIENT + "&grant_type=refresh_token&refresh_token=" + encode(current.refresh), null);
-        if (reply.status == 400 || reply.status == 401) {
+        if (reply.status == 400 || reply.status == 401 || (nativeLogin && (reply.status == 403 || reply.status == 422))) {
             JSONObject result = reply.object();
             String error = result.optString("error");
             String code = result.optString("error_code");
-            if ("invalid_grant".equals(error) || "access_denied".equals(error) ||
-                    (nativeLogin && ("refresh_token_not_found".equals(code) || "refresh_token_already_used".equals(code)
-                            || "session_not_found".equals(code) || "session_expired".equals(code)))) throw new SignInRequired();
+            boolean denied = nativeLogin && !code.isEmpty()
+                    ? "refresh_token_not_found".equals(code) || "refresh_token_already_used".equals(code)
+                        || "session_not_found".equals(code) || "session_expired".equals(code)
+                        || "user_banned".equals(code) || "user_not_found".equals(code)
+                    : "invalid_grant".equals(error) || "access_denied".equals(error);
+            if (denied) throw new SignInRequired();
         }
         if (reply.status != 200) throw new IOException("续期服务暂时不可用，请刷新设备。");
         Session next = parseSession(reply.object(), current.refresh);

@@ -140,6 +140,17 @@ async function main() {
   await assert.rejects(()=>native.renewPhoneSession(rotated),/重新验证/);
   await assert.rejects(()=>native.beginPhoneLogin(),/客户端密码登录/);
   assert.equal(queue.length,0);
+  for (const [status, body] of [[401,'gateway'], [403,'<html>policy</html>'],
+      [400,'{"error":"invalid_grant","error_code":"unexpected_failure"}'],
+      [409,'{"error":"invalid_grant"}'], [429,'{"error_code":"session_expired"}']]) {
+    transport=async ()=>({responseCode:status,result:body});
+    await assert.rejects(()=>native.renewPhoneSession(rotated),/暂时不可用/);
+  }
+  for (const [status, code] of [[403,'session_not_found'], [422,'session_expired'],
+      [403,'user_banned'], [401,'user_not_found'], [400,'refresh_token_already_used']]) {
+    transport=async ()=>({responseCode:status,result:JSON.stringify({error_code:code})});
+    await assert.rejects(()=>native.renewPhoneSession(rotated),/重新验证/);
+  }
   for (const errorCode of [2300006,2300007,2300028,2300052,2300055,2300056]) {
     transport = async () => { throw {code:errorCode}; };
     assert.equal((await service.checkPhoneLogin(grant)).state,'network');

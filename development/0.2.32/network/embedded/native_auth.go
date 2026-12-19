@@ -164,6 +164,29 @@ func nativeSecret(s string) bool {
 	return true
 }
 
+// A gateway can return 401/403 without the issuer revoking the device. Never
+// accept a failed exchange, but don't discard its saved grant on status alone.
+func refreshRejection(body io.Reader) error {
+	const limit = 16 << 10
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	var rejection struct {
+		Code  string `json:"error_code"`
+		OAuth string `json:"error"`
+	}
+	if err != nil || len(b) > limit || json.Unmarshal(b, &rejection) != nil {
+		return errNativeUnavailable
+	}
+	switch rejection.Code {
+	case "refresh_token_not_found", "refresh_token_already_used", "session_not_found", "session_expired", "user_banned", "user_not_found":
+		return errNativeExpired
+	case "":
+		if rejection.OAuth == "invalid_grant" || rejection.OAuth == "access_denied" {
+			return errNativeExpired
+		}
+	}
+	return errNativeUnavailable
+}
+
 func (d *nativeDeployment) request(ctx context.Context, method, suffix, secret string, payload, result any, expected int) (int, error) {
 	var content []byte
 	if payload != nil {
@@ -211,6 +234,12 @@ func (d *nativeDeployment) request(ctx context.Context, method, suffix, secret s
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != expected {
+		if d.publishableKey != "" && suffix == "/token?grant_type=refresh_token" {
+			switch resp.StatusCode {
+			case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity:
+				return resp.StatusCode, refreshRejection(resp.Body)
+			}
+		}
 		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 && resp.StatusCode <= 599 {
 			return resp.StatusCode, errNativeUnavailable
 		}
@@ -416,11 +445,8 @@ func (d *nativeDeployment) supabaseGrant(ctx context.Context, grant string, body
 	if grant == "refresh_token" && status == http.StatusConflict {
 		return nativeGrant{}, errNativeUnavailable
 	}
-	if status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusUnprocessableEntity {
-		if grant == "password" {
-			return nativeGrant{}, errInvalidCredentials
-		}
-		return nativeGrant{}, errNativeExpired
+	if grant == "password" && (status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusUnprocessableEntity) {
+		return nativeGrant{}, errInvalidCredentials
 	}
 	if err != nil {
 		return nativeGrant{}, err
