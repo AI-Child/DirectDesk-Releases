@@ -6,7 +6,7 @@ import { preferences } from '@kit.ArkData';
 import { PhoneProfileEditor } from './PhoneProfileEditor';
 import { PhoneFileInbox } from './PhoneFileInbox';
 import { common } from '@kit.AbilityKit';
-import { beginPhoneLogin, checkPhoneLogin, confirmPhoneSession, phoneDevices, PhoneGrant, PhonePeer, PhoneSession, phoneRenewalAt, PHONE_DIRECTORY_AUTH_REJECTED, phoneLoginIsNative, signInPhone, revokePhoneSession } from '../service/network/PhoneAccount';
+import { beginPhoneLogin, checkPhoneLogin, confirmPhoneSession, phoneDevices, PhoneGrant, PhonePeer, PhoneSession, phoneRenewalAt, PHONE_DIRECTORY_AUTH_REJECTED, PHONE_DIRECTORY_FORBIDDEN, phoneLoginIsNative, signInPhone, revokePhoneSession } from '../service/network/PhoneAccount';
 import { clearPhoneAccount, currentPhoneSession, savedPhoneAccount, savedPhoneAccountNeedsUnlock, savePhoneAccount } from '../service/network/PhoneAccountStore';
 import { verificationPage } from '../service/network/AccountLoginCode';
 
@@ -45,8 +45,17 @@ export struct PhoneAccountPanel {
         this.devices = others;
         this.readAliases();
       }
-    } catch {
-      // A missed directory poll should preserve the current selection and retry on the next tick.
+    } catch (error) {
+      if (this.session !== session || generation !== this.joinGeneration || !this.signedIn) return;
+      const failure = error as Error;
+      // Preserve selection on a network interruption. A refused account must
+      // not leave old peers visible until the next access-token deadline.
+      if (failure.name === PHONE_DIRECTORY_AUTH_REJECTED || failure.name === PHONE_DIRECTORY_FORBIDDEN ||
+        failure.message === '本机账号需要重新验证。') {
+        this.devices = [];
+        this.paths = {};
+        await this.refresh(failure);
+      }
     } finally { this.readingPresence = false; }
   }
   private readingPaths:boolean = false;
@@ -154,7 +163,11 @@ export struct PhoneAccountPanel {
   }
   private async join(session:PhoneSession, generation:number, delay:number):Promise<void> {
     if (generation!==this.joinGeneration || this.session!==session) return;
-    if (session.until<=Date.now()) {this.note='本机账号需要重新验证。'; return;}
+    if (session.until<=Date.now()) {
+      this.note=session.refresh ? '正在恢复账号连接…' : '本机账号需要重新验证。';
+      this.scheduleRenewal(session);
+      return;
+    }
     try {
       const local=await joinPhoneNetwork(this.ctx().filesDir,session);
       if (generation!==this.joinGeneration || this.session!==session) return;
@@ -215,7 +228,7 @@ export struct PhoneAccountPanel {
   private async restore(attempt: number = 0): Promise<void> {
     clearTimeout(this.restoreTimer);
     const id = ++this.epoch;
-    this.busy = true;
+    if (attempt === 0) this.busy = true;
     try {
       const saved = await savedPhoneAccount(this.ctx());
       if (id !== this.epoch) return;
@@ -231,15 +244,17 @@ export struct PhoneAccountPanel {
       this.restoreFailed = true;
       const needsUnlock = savedPhoneAccountNeedsUnlock(error as Error);
       this.note = needsUnlock ? '手机解锁后可恢复已保存的登录。' : '暂时无法读取已保存的登录，可点「恢复登录」重试。';
-      if (needsUnlock && attempt < 3) {
+      if (needsUnlock) {
+        const delay = Math.min(30000, 3000 * Math.pow(2, Math.max(0, attempt - 2)));
         this.restoreTimer = setTimeout(() => {
-          if (id === this.epoch) this.restore(attempt + 1);
-        }, 3000);
+          if (id === this.epoch) this.restore(Math.min(6, attempt + 1));
+        }, delay);
       }
     } finally { if (id === this.epoch) this.busy = false; }
   }
-  private async refresh(): Promise<void> {
+  private async refresh(pollFailure?: Error): Promise<void> {
     if (!this.session) return;
+    const polled = this.session;
     this.resetJoin();
     const generation = this.joinGeneration;
     const id = this.epoch;
@@ -249,12 +264,15 @@ export struct PhoneAccountPanel {
     this.selectedId = '';
     this.selectedMessage = '';
     try {
+      if (pollFailure && pollFailure.name !== PHONE_DIRECTORY_AUTH_REJECTED) throw pollFailure;
       let live = await this.currentSession(this.session);
       if (!active()) return;
       this.session = live;
       const rememberOwner = (owner: string): void => { if (active()) this.ownerId = owner; };
       let items: PhonePeer[];
       try {
+        if (pollFailure && live.access === polled.access) throw pollFailure;
+        if (pollFailure) this.directoryRenewedSession = live;
         items = await phoneDevices(live, rememberOwner);
       } catch (e) {
         if (!active()) return;
@@ -294,6 +312,13 @@ export struct PhoneAccountPanel {
         this.signedIn = false;
         this.note = '账号授权已到期，请重新登录。';
       } else {
+        if (failure.name === PHONE_DIRECTORY_FORBIDDEN || failure.name === PHONE_DIRECTORY_AUTH_REJECTED) {
+          // Stop using a denied roster. Only an explicit revocation by the
+          // issuer may discard the saved renewal credential.
+          this.localAddress = ''; this.paths = {}; this.selfId = '';
+          try { await leavePhoneNetwork(); } catch {}
+          if (!active()) return;
+        }
         this.note='暂时无法读取设备，手机会自动重试。';
         clearTimeout(this.renewalTimer);
         const current = this.session;
@@ -567,10 +592,10 @@ export struct PhoneAccountPanel {
           } else if (this.nativeLogin) {
             TextInput({ placeholder: '邮箱', text: this.email }).id('phoneAccountEmail')
               .type(InputType.Email).width('90%').constraintSize({ maxWidth: 360 })
-              .onChange((value: string) => { this.email = value; })
+              .onChange((value: string) => { if (this.restoreFailed) this.cancel(); this.email = value; })
             TextInput({ placeholder: '密码', text: this.password }).id('phoneAccountPassword')
               .type(InputType.Password).width('90%').constraintSize({ maxWidth: 360 })
-              .onChange((value: string) => { this.password = value; })
+              .onChange((value: string) => { if (this.restoreFailed) this.cancel(); this.password = value; })
               .onSubmit(() => { this.submitPassword(); })
             Button('登录这台手机').id('phoneAccountPasswordLogin')
               .width(224).height(58).fontSize(20).fontWeight(FontWeight.Medium)

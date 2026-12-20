@@ -23,6 +23,26 @@ func TestPhoneViewerReportsFirstRenderedFrame(t *testing.T) {
 	}
 }
 
+func TestPhoneViewerIdleFollowsRenderedFramesOnly(t *testing.T) {
+	var events []bool
+	trace := &phoneViewTrace{
+		firstFrame:  func(int, int) {},
+		idleChanged: func(idle bool) { events = append(events, idle) },
+	}
+	for _, s := range []string{
+		"frame-idle\nfirst-packet\nframe-resumed\nfirst-frame 0 1280\nframe-idle\n",
+		"first-frame 564 1280\r\nframe-resumed\nframe-idle extra\nframe-",
+		"idle\r\nframe-idle\nfirst-packet\nfirst-frame 564 1280\n",
+		strings.Repeat("x", 129), "frame-resumed\nframe-res", "umed\r\n",
+		"frame-resumed\nframe-idle\nframe-resumed\n",
+	} {
+		_, _ = trace.Write([]byte(s))
+	}
+	if len(events) != 4 || !events[0] || events[1] || !events[2] || events[3] {
+		t.Fatalf("unexpected idle transitions: %v", events)
+	}
+}
+
 func TestPhoneViewerOnlyForwardsBoundedGestureAfterPicture(t *testing.T) {
 	var received []phoneGesture
 	var epochs []uint32

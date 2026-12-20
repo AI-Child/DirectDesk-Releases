@@ -244,6 +244,18 @@ def build(work, ide, engine, engine_sha256, account_config=None, phone_share_pre
                     "-p", "module=entry@default", "-p", "product=default", "--no-daemon"], cwd=work, env=env, check=True)
 
 
+def verify_share_controls(bytecode, enabled):
+    # A reused project can retain the native library after an account panel
+    # update removes the actual invitation and stop controls. Check the HAP.
+    controls = ("openPhoneScreenShare", "acceptPhoneScreenInvitation", "stopPhoneScreenShare",
+                "acceptPhoneBoardInvitation", "directDeskShareBoard", "takeBoardGesture")
+    present = [key for key in controls if key.encode("ascii") in bytecode]
+    if enabled and len(present) != len(controls):
+        raise ValueError("手机共享界面缺少入口：" + ", ".join(k for k in controls if k not in present))
+    if not enabled and present:
+        raise ValueError("未启用手机画面共享的安装包包含共享入口")
+
+
 def export_unsigned(work, output, phone_share_preview=False):
     source = work / "entry/build/default/outputs/default/entry-default-unsigned.hap"
     with zipfile.ZipFile(source) as bundle:
@@ -257,10 +269,18 @@ def export_unsigned(work, output, phone_share_preview=False):
         preview_lib = "libs/arm64-v8a/libdirectdesk_screen_share.so"
         if phone_share_preview:
             expected.append(preview_lib)
+            entry = next(a for a in metadata["module"]["abilities"] if a["name"] == "EntryAbility")
+            grants = {p["name"] for p in metadata["module"]["requestPermissions"]}
+            if ("audioRecording" not in entry.get("backgroundModes", []) or
+                    "ohos.permission.KEEP_BACKGROUND_RUNNING" not in grants or
+                    "ohos.permission.MICROPHONE" in grants):
+                raise ValueError("手机画面共享的后台任务或麦克风权限声明不正确")
         elif preview_lib in bundle.namelist():
             raise ValueError("正式包包含手机画面预览组件")
         for name in expected:
             contents = bundle.read(name)
+            if name == "ets/modules.abc":
+                verify_share_controls(contents, phone_share_preview)
             if not contents or (name.endswith(".so") and
                                 (contents[:4] != b"\x7fELF" or contents[18:20] != b"\xb7\x00")):
                 raise ValueError("安装包组件为空或架构不匹配：" + name)

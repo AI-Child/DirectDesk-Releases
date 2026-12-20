@@ -59,7 +59,11 @@ async function verifyOpenDesktopRenewal() {
       }
     },
     'libdirectdesk_wireless.so':{default:{
-      start:async (_,access)=>{ started.push(access); return '100.64.0.8'; },
+      start:async (_,access)=>{
+        started.push(access);
+        if (access==='new' && started.length===2) return '!management-unavailable';
+        return '100.64.0.8';
+      },
       open:async ()=>{ opens++; return '127.128.0.2'; },
       stop:async ()=>{ stops++; return ''; }
     }}
@@ -85,9 +89,12 @@ async function verifyOpenDesktopRenewal() {
   assert.deepEqual(started,['old']);
   await advance(2000);
   assert.deepEqual(started,['old','new']);
+  assert.equal(stops,0);
+  await advance(2000);
+  assert.deepEqual(started,['old','new','new']);
   assert.equal(opens,1);
   revoked=true;
-  await advance(16500);
+  await advance(14500);
   assert.equal(stops,1);
   assert.equal(timers.size,0);
   assert.equal(network.canSendDesktopFile(endpoint),false);
@@ -174,6 +181,8 @@ async function main() {
   await assert.rejects(()=>service.renewPhoneSession(renewed),/重新验证/);
   transport=async ()=>({responseCode:401,result:'unauthorized'});
   await assert.rejects(()=>service.phoneDevices(renewed),{name:service.PHONE_DIRECTORY_AUTH_REJECTED});
+  transport=async ()=>({responseCode:403,result:'<html>policy</html>'});
+  await assert.rejects(()=>service.phoneDevices(renewed),{name:'PhoneDirectoryForbidden'});
   transport=async ()=>({responseCode:503,result:'unavailable'});
   await assert.rejects(()=>service.phoneDevices(renewed),err=>err.name!==service.PHONE_DIRECTORY_AUTH_REJECTED);
   const calls = [];
@@ -188,6 +197,7 @@ async function main() {
     phoneLoginIsNative:service.phoneLoginIsNative,
     revokePhoneSession:service.revokePhoneSession,
     PHONE_DIRECTORY_AUTH_REJECTED:service.PHONE_DIRECTORY_AUTH_REJECTED,
+    PHONE_DIRECTORY_FORBIDDEN:service.PHONE_DIRECTORY_FORBIDDEN,
     phoneRenewalAt:service.phoneRenewalAt,
     checkPhoneLogin: async ()=>({state:'approved',session}),
     phoneDevices: async ()=>{ calls.push('list'); if(!directoryAvailable)throw new Error('offline'); return [{id:'p',name:'办公室',online:true}]; }
@@ -259,6 +269,53 @@ async function main() {
   const missing = await restoreWithRejectedAccess('no refresh',session);
   assert.deepEqual(missing.seen,{credentialTypes:['saved'],forced:0});
   assert.equal(missing.panel.signedIn,false);
+  // A 401 received by the periodic presence poll has to enter the same
+  // renewal path as a manual refresh. A stale poll must not revive a logout.
+  const pollPanel = new PhoneAccountPanel();
+  pollPanel.getUIContext=ui.getUIContext;
+  pollPanel.session=refreshable;pollPanel.ownerId='owner';pollPanel.localAddress='self';
+  pollPanel.signedIn=true;pollPanel.busy=false;
+  pollPanel.devices=[{id:'stale',online:true}];
+  let forcedPolls=0;
+  storage.currentPhoneSession=async (_,value,force)=>{
+    if(!force)return value;
+    forcedPolls++;return renewed;
+  };
+  account.phoneDevices=async ()=>{throw new Error('network');};
+  await pollPanel.updatePresence();
+  assert.equal(pollPanel.devices[0].id,'stale');assert.equal(forcedPolls,0);
+  const beforeDeny = calls.filter(c=>c==='clear').length;
+  let leaves=0;
+  panelImports['../service/network/PhoneNetwork'].leavePhoneNetwork=async()=>{leaves++;};
+  account.phoneDevices=async ()=>{const e=new Error('denied');e.name='PhoneDirectoryForbidden';throw e;};
+  await pollPanel.updatePresence();
+  assert.equal(pollPanel.devices.length,0,'403 must hide previously authorized peers');
+  assert.equal(pollPanel.signedIn,true);
+  assert.equal(pollPanel.session,refreshable);
+  assert.equal(leaves,1);
+  assert.equal(pollPanel.localAddress,'');
+  assert.equal(forcedPolls,0);
+  assert.equal(calls.filter(c=>c==='clear').length,beforeDeny);
+  account.phoneDevices=async (_,owner)=>{owner('owner');return [{id:'back',online:true}];};
+  await pollPanel.refresh();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(pollPanel.localAddress,'100.64.0.7');
+  assert.equal(pollPanel.devices[0].id,'back');
+  assert.equal(forcedPolls,0);
+  account.phoneDevices=async (value,owner)=>{
+    if(value!==renewed)throw unauthorized();
+    owner('owner');return [{id:'verified',name:'home',online:true}];
+  };
+  await pollPanel.updatePresence();
+  assert.equal(forcedPolls,1,'periodic 401 should trigger one renewal');
+  assert.equal(pollPanel.session,renewed);
+  assert.equal(pollPanel.devices[0].id,'verified');
+  let rejectOldPoll;
+  account.phoneDevices=()=>new Promise((_,reject)=>{rejectOldPoll=reject;});
+  const obsoletePoll=pollPanel.updatePresence();
+  pollPanel.cancel();rejectOldPoll(unauthorized());await obsoletePoll;
+  assert.equal(forcedPolls,1);
+  console.log('PASS background 401 renewal, 403 roster removal without logout, transient failure and stale poll cancellation');
   storage.currentPhoneSession=async (_,value)=>value;
 
   const memory = new Map();

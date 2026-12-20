@@ -32,8 +32,18 @@ type phoneVideoSource struct {
 	state         uint32
 	queued        int
 	started       bool
+	pictures      uint32
+	written       uint32
 	codecConfig   []byte
 	pendingConfig []byte
+}
+
+// Keep codec output and complete transport writes separate. Neither a
+// keepalive nor an accepted-but-discarded picture is a delivered video frame.
+func (s *phoneVideoSource) progress() (pictures, written uint32, waitingForKeyframe bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pictures, s.written, s.state == phoneVideoLive && s.ctx.Err() == nil && !s.started
 }
 
 func newPhoneVideoSource(parent context.Context) *phoneVideoSource {
@@ -70,6 +80,8 @@ func (s *phoneVideoSource) resetTransport() {
 	defer s.mu.Unlock()
 	if s.state == phoneVideoLive {
 		s.state = phoneVideoConnecting
+		// The next transport must write its own first picture.
+		s.written = 0
 		s.started = false
 		s.discardFramesLocked()
 	}
@@ -97,6 +109,7 @@ func (s *phoneVideoSource) enqueue(data []byte, config, keyframe bool) bool {
 		s.pendingConfig = append(s.pendingConfig, data...)
 		return true
 	}
+	s.pictures++
 	if len(s.pendingConfig) != 0 {
 		s.codecConfig, s.pendingConfig = s.pendingConfig, nil
 		s.started = false
@@ -147,6 +160,9 @@ func (s *phoneVideoSource) produce(ctx context.Context, send func([]byte, bool) 
 			if err := send(frame.data, false); err != nil {
 				return err
 			}
+			s.mu.Lock()
+			s.written++
+			s.mu.Unlock()
 		}
 	}
 }

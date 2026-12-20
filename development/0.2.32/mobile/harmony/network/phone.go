@@ -35,6 +35,10 @@ var manager = func() string {
 
 var accountHTTP = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 var errUnavailable = errors.New("management-unavailable")
+
+// Reject the current network operation without revoking the saved account.
+// Never use cached peers on a rejected grant, even if the next request times out.
+var errAccess = errors.New("network-access-unconfirmed")
 var errAccount = errors.New("reauth")
 var errRoute = errors.New("route-unavailable")
 var errStarting = errors.New("network-start")
@@ -143,6 +147,7 @@ type phoneAccount struct {
 	personal     personalReplica
 	engine       *embed.Client
 	dir, owner   string
+	localID      string
 	local        netip.Addr
 	grant        *phoneGrantLease
 	ctx          context.Context
@@ -176,7 +181,7 @@ func readDirectory(ctx context.Context, token, path string, result any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
-		return errAccount
+		return errAccess
 	}
 	if resp.StatusCode != 200 {
 		return errUnavailable
@@ -197,18 +202,21 @@ func readPhoneRoster(ctx context.Context, token string) ([]phonePeer, error) {
 func (a *phoneAccount) roster(ctx context.Context) ([]phonePeer, error) {
 	grant := a.grant.current()
 	if grant == nil {
-		return nil, errAccount
+		return nil, errAccess
 	}
 	peers, err := readPhoneRoster(ctx, grant.token)
 	current := a.grant.current()
 	if current == nil {
-		return nil, errAccount
+		return nil, errAccess
 	}
 	if current != grant {
 		peers, err = readPhoneRoster(ctx, current.token)
 		if a.grant.current() != current {
 			return nil, errUnavailable
 		}
+	}
+	if errors.Is(err, errAccess) {
+		a.invalidateRoster()
 	}
 	return peers, err
 }
@@ -262,7 +270,7 @@ func waitForPhoneRegistration(ctx context.Context, owner string, local netip.Add
 func (a *phoneAccount) target(ctx context.Context, id string) (binding, error) {
 	peers, err := a.roster(ctx)
 	if ctx.Err() != nil {
-		return binding{}, errAccount
+		return binding{}, errAccess
 	}
 	if err != nil {
 		return binding{}, err
@@ -271,6 +279,7 @@ func (a *phoneAccount) target(ctx context.Context, id string) (binding, error) {
 }
 func (a *phoneAccount) targetFromRoster(id string, peers []phonePeer) (binding, error) {
 	if _, err := rosterPeer(peers, a.owner, "", a.local); err != nil {
+		a.invalidateRoster()
 		return binding{}, err
 	}
 	var ip netip.Addr
@@ -340,6 +349,7 @@ func (a *phoneAccount) activeRoster(ctx context.Context) ([]phonePeer, error) {
 	}
 	if err == nil {
 		if _, err := rosterPeer(peers, a.owner, "", a.local); err != nil {
+			a.invalidateRoster()
 			return nil, err
 		}
 		a.cacheRoster(peers)
@@ -433,11 +443,53 @@ func phoneName(dir string) (string, error) {
 	}
 	return "directdesk-phone-" + name, nil
 }
+
+// Called only after the account, local device and target were verified. Mobile
+// gets a fresh JWT on account rotation, not on a separate device timer. Allow
+// one more rotation for recovery if the management service is temporarily down.
+func rotatePhoneGrant(lease *phoneGrantLease, client deviceAuthClient, next *phoneGrant) bool {
+	previous := lease.current()
+	if previous == nil || next.token == "" || next.token == previous.token {
+		return false
+	}
+	now := time.Now()
+	deadline := client.DeviceAuthDeadline()
+	if !deadline.IsZero() && !now.Before(deadline) {
+		return false // Use normal server registration for an expired device.
+	}
+	if !lease.set(next) {
+		return false
+	}
+	retryMargin := max(deviceAuthLead, next.expires.Sub(now))
+	if deadline.IsZero() || deadline.After(next.expires.Add(retryMargin)) {
+		return true
+	}
+	// Never hold the phone/session lock across an RPC. The engine alone
+	// applies the returned deadline. A delayed rejection from an older grant
+	// cannot invalidate a newer verified session or undo logout.
+	go func() {
+		ctx, cancel := context.WithTimeout(lease.ctx, min(deviceAuthWindow, time.Until(deadline), time.Until(next.expires)))
+		defer cancel()
+		if ctx.Err() != nil || lease.current() != next {
+			return
+		}
+		if deviceAuthRejected(client.ExtendDeviceAuth(ctx, next.token)) {
+			lease.mu.Lock()
+			defer lease.mu.Unlock()
+			if lease.grant == next {
+				lease.grant = nil
+				lease.cancel()
+			}
+		}
+	}()
+	return true
+}
+
 func startPhone(dir, token string, until time.Time) (string, error) {
 	phone.Lock()
 	defer phone.Unlock()
 	if token == "" || len(token) > 32768 || !time.Now().Before(until) || !filepath.IsAbs(dir) {
-		return "", errAccount
+		return "", errAccess
 	}
 	dir = filepath.Clean(dir)
 	old := phone.current
@@ -456,8 +508,11 @@ func startPhone(dir, token string, until time.Time) (string, error) {
 	if err := readDirectory(ctx, token, "/api/users/current", &owner); err != nil {
 		return "", err
 	}
-	if owner.ID == "" || owner.Blocked || owner.Pending {
+	if owner.Blocked || owner.Pending {
 		return "", errAccount
+	}
+	if strings.TrimSpace(owner.ID) == "" || len(owner.ID) > 256 {
+		return "", errAccess
 	}
 	next := &phoneGrant{token: token, expires: until}
 	if old != nil && old.owner == owner.ID && old.dir == dir && old.grant.current() != nil {
@@ -465,14 +520,14 @@ func startPhone(dir, token string, until time.Time) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if _, err := rosterPeer(peers, old.owner, "", old.local); err == nil {
+		if self, err := rosterPeer(peers, old.owner, "", old.local); err == nil && self.ID == old.localID {
 			if old.route != nil {
 				b, targetErr := old.targetFromRoster(old.selected, peers)
 				if targetErr != nil || b.key != old.key || b.ip != old.route.target {
 					old.closeRoute()
 				}
 			}
-			if old.grant.set(next) {
+			if rotatePhoneGrant(old.grant, old.engine, next) {
 				old.cacheRoster(peers)
 				return old.local.String(), nil
 			}
@@ -512,7 +567,7 @@ func startPhone(dir, token string, until time.Time) (string, error) {
 		}
 	}()
 	if !lease.set(next) {
-		return "", errAccount
+		return "", errAccess
 	}
 	if err = c.Start(ctx); err != nil {
 		return "", diag.failure("connect", err)
@@ -533,11 +588,16 @@ func startPhone(dir, token string, until time.Time) (string, error) {
 	defer cancelDirectory()
 	peers, err := waitForPhoneRegistration(directoryContext, owner.ID, a.local, a.roster)
 	if lease.current() == nil {
-		return "", errAccount
+		return "", errAccess
 	}
 	if err != nil {
 		return "", err
 	}
+	self, err := rosterPeer(peers, owner.ID, "", a.local)
+	if err != nil {
+		return "", err
+	}
+	a.localID = self.ID
 	a.personal.dir = filepath.Join(dir, "personal-"+hex.EncodeToString(hash[:]))
 	a.cacheRoster(peers)
 	go a.syncProfiles()
@@ -551,11 +611,11 @@ func openPhoneDesktop(id string) (string, error) {
 	defer phone.Unlock()
 	a := phone.current
 	if a == nil {
-		return "", errAccount
+		return "", errAccess
 	}
 	grant := a.grant.current()
 	if grant == nil {
-		return "", errAccount
+		return "", errAccess
 	}
 	if id == "" || len(id) > 256 {
 		return "", errIdentity
@@ -594,13 +654,13 @@ func openPhoneDesktop(id string) (string, error) {
 			break
 		}
 		if startup.Err() != nil {
-			return "", errAccount
+			return "", errAccess
 		}
 		if attempt == 2 {
 			return "", errRoute
 		}
 		if waitForDesktopRetry(startup, path, initial, time.Second) != nil {
-			return "", errAccount
+			return "", errAccess
 		}
 		current, err := a.target(startup, id)
 		if err != nil {
@@ -611,7 +671,7 @@ func openPhoneDesktop(id string) (string, error) {
 		}
 	}
 	if startup.Err() != nil {
-		return "", errAccount
+		return "", errAccess
 	}
 	if reuse {
 		return address.String(), nil
@@ -657,6 +717,12 @@ func (a *phoneAccount) syncProfiles() {
 		case <-time.After(25 * time.Second):
 		}
 	}
+}
+
+func (a *phoneAccount) invalidateRoster() {
+	a.rosterMu.Lock()
+	a.pathRoster, a.pathRosterAt = nil, time.Time{}
+	a.rosterMu.Unlock()
 }
 
 func (a *phoneAccount) cacheRoster(peers []phonePeer) {

@@ -59,8 +59,8 @@ func TestManagementAccountErrorClassification(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"unauthorized", 401, "reauth_required"},
-		{"forbidden", 403, ""},
+		{"unauthorized", 401, "temporarily_unavailable"},
+		{"forbidden", 403, "temporarily_unavailable"},
 		{"rate-limited", 429, "temporarily_unavailable"},
 		{"server-error", 500, "temporarily_unavailable"},
 		{"unavailable", 503, "temporarily_unavailable"},
@@ -109,6 +109,44 @@ func TestRotatedSessionPersistsDuringOutageAndRequiresOwnerOnRetry(t *testing.T)
 	}
 }
 
+func TestUnconfirmedRotationSurvivesRestartWithoutAuthorizingAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"unauthorized", 401, "{}"}, {"forbidden", 403, "{}"},
+		{"empty owner", 200, "{}"}, {"blank owner", 200, `{"id":"   "}`},
+		{"wrong type", 200, `{"id":23}`}, {"incomplete response", 200, `{"id":`},
+		{"gateway page", 200, "<html>offline</html>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, next, _ := recoverySessions(t)
+			recoveryCloud(t, tc.status, tc.body)
+			err := verifyRenewedSession(t.Context(), old, next, true)
+			if err == nil || accountError(err).Code != "temporarily_unavailable" ||
+				errors.Is(err, errDirectoryReadUnavailable) || errors.Is(err, errReauthRequired) {
+				t.Errorf("directory rejection permitted grace or forced login: %v", err)
+			}
+			saved, err := readSession()
+			if err != nil || saved != next {
+				t.Fatal("Windows retained a superseded grant after issuer rotation")
+			}
+			if err := verifyRenewedSession(t.Context(), saved, saved, true); err == nil {
+				t.Fatal("saved credentials bypassed a rejected owner check")
+			}
+			recoveryCloud(t, http.StatusOK, `{"id":"other-owner"}`)
+			if err := verifyRenewedSession(t.Context(), saved, saved, true); err == nil {
+				t.Fatal("reopened session accepted a different owner")
+			}
+			recoveryCloud(t, http.StatusOK, `{"id":"fixture-owner"}`)
+			if err := verifyRenewedSession(t.Context(), saved, saved, true); err != nil {
+				t.Fatal("reopened session did not recover after directory confirmation")
+			}
+		})
+	}
+}
+
 func TestConfirmedRotationStoresVerifiedSession(t *testing.T) {
 	previous, next, _ := recoverySessions(t)
 	recoveryCloud(t, http.StatusOK, `{"id":"fixture-owner"}`)
@@ -131,8 +169,6 @@ func TestRenewalDenialPreservesExistingProtectedSession(t *testing.T) {
 		{"different-cloud-owner", "fixture-owner", `{"id":"other-owner"}`, "", 200},
 		{"blocked", "fixture-owner", `{"id":"fixture-owner","is_blocked":true}`, "", 200},
 		{"approval-pending", "fixture-owner", `{"id":"fixture-owner","pending_approval":true}`, "", 200},
-		{"forbidden", "fixture-owner", "{}", "", 403},
-		{"rejected-bearer", "fixture-owner", "{}", "reauth_required", 401},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			previous, next, path := recoverySessions(t)

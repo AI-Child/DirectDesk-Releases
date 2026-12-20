@@ -19,6 +19,12 @@ typedef void (*DDPhoneVideoStatus)(void *context, DDPhoneVideoState state, int32
 DDPhoneEncoder *DDPhoneEncoderStart(int32_t width, int32_t height, int32_t fps, int64_t bitrate,
                                    DDPhoneVideoPacket onPacket, DDPhoneVideoStatus onStatus,
                                    void *context);
+// Called by the monitor that owns the encoder, never concurrently with Stop.
+void DDPhoneEncoderRequestSync(DDPhoneEncoder *encoder);
+#ifdef DD_SHARE_INPUT_TRACE
+// Diagnostic build only. Counts surface input requests, not displayed pixels.
+bool DDPhoneEncoderInputStats(DDPhoneEncoder *encoder, uint32_t *requests, uint32_t *errors);
+#endif
 void DDPhoneEncoderStop(DDPhoneEncoder *encoder);
 
 #endif

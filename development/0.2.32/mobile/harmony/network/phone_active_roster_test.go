@@ -45,11 +45,19 @@ func TestActiveRosterRecoversFromTransientDirectoryFailure(t *testing.T) {
 	if peers, err := a.activeRoster(t.Context()); err != nil || len(peers) != 2 || peers[1] != previous[1] {
 		t.Fatalf("temporary outage did not retain the verified roster: %v", err)
 	}
-	status = http.StatusUnauthorized
-	if _, err := a.activeRoster(t.Context()); !errors.Is(err, errAccount) {
-		t.Fatalf("explicit authorization rejection used stale data: %v", err)
+	for _, denied := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		a.cacheRoster(previous)
+		status = denied
+		if peers, err := a.activeRoster(t.Context()); len(peers) != 0 || err == nil || errors.Is(err, errAccount) || errors.Is(err, errUnavailable) {
+			t.Errorf("directory %d must deny access without clearing login: %v", denied, err)
+		}
+		status = http.StatusServiceUnavailable
+		if peers, err := a.activeRoster(t.Context()); len(peers) != 0 || err == nil {
+			t.Errorf("directory outage reused roster after %d", denied)
+		}
 	}
 	status = http.StatusServiceUnavailable
+	a.cacheRoster(previous)
 	a.pathRosterAt = time.Now().Add(-46 * time.Second)
 	if _, err := a.activeRoster(t.Context()); !errors.Is(err, errUnavailable) {
 		t.Fatalf("expired verified roster was accepted: %v", err)
@@ -68,6 +76,34 @@ func TestActiveRosterRecoversFromTransientDirectoryFailure(t *testing.T) {
 	data = "[]"
 	if peers, err := a.activeRoster(t.Context()); len(peers) != 0 || !errors.Is(err, errIdentity) || errors.Is(err, errUnavailable) {
 		t.Fatalf("missing local device was treated as an outage during a live session: %v", err)
+	}
+}
+
+func TestNetworkGrantFailureDoesNotRevokeSavedLogin(t *testing.T) {
+	original := accountHTTP
+	t.Cleanup(func() { accountHTTP = original })
+	dir := t.TempDir()
+	if _, err := startPhone(dir, "expired", time.Now().Add(-time.Second)); err == nil || errors.Is(err, errAccount) {
+		t.Errorf("expired network grant affected saved login: %v", err)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+		reauth bool
+	}{
+		{401, "", false}, {403, "", false}, {200, "{}", false},
+		{200, `{"id":"test","is_blocked":true}`, true},
+		{200, `{"id":"test","pending_approval":true}`, true},
+	} {
+		accountHTTP = &http.Client{Transport: activeRosterTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/api/users/current" {
+				t.Fatal("unverified owner accessed peers")
+			}
+			return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+		})}
+		if _, err := startPhone(dir, "fixture", time.Now().Add(time.Minute)); err == nil || errors.Is(err, errAccount) != tc.reauth {
+			t.Errorf("unexpected login decision for %d %s: %v", tc.status, tc.body, err)
+		}
 	}
 }
 

@@ -1,4 +1,7 @@
 #include "encoder.h"
+#ifdef DD_SHARE_LOG
+#include <hilog/log.h>
+#endif
 
 #include <multimedia/player_framework/native_avbuffer.h>
 #include <multimedia/player_framework/native_avcodec_videoencoder.h>
@@ -8,6 +11,9 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef DD_SHARE_INPUT_TRACE
+#include <stdatomic.h>
+#endif
 
 enum { EARLY_CONFIG_LIMIT = 16 * 1024 };
 
@@ -24,7 +30,58 @@ struct DDPhoneEncoder {
     size_t earlyConfigSize;
     bool submitted;
     bool encoding;
+#ifdef DD_SHARE_INPUT_TRACE
+    bool inputTrace;
+    atomic_uint inputRequests;
+    atomic_uint inputErrors;
+#endif
 };
+
+#ifdef DD_SHARE_INPUT_TRACE
+// Surface mode keeps raw frames inside the OS. Return each input slot immediately
+// without reading any pixels or overriding encoding parameters.
+static void surfaceInput(OH_AVCodec *codec, uint32_t index, OH_AVFormat *parameter, void *context)
+{
+    (void)parameter;
+    DDPhoneEncoder *encoder = context;
+    atomic_fetch_add_explicit(&encoder->inputRequests, 1, memory_order_relaxed);
+    if (OH_VideoEncoder_PushInputParameter(codec, index) != AV_ERR_OK) {
+        atomic_fetch_add_explicit(&encoder->inputErrors, 1, memory_order_relaxed);
+    }
+}
+
+static void traceSurfaceInput(DDPhoneEncoder *encoder)
+{
+    atomic_init(&encoder->inputRequests, 0);
+    atomic_init(&encoder->inputErrors, 0);
+    encoder->inputTrace = OH_VideoEncoder_RegisterParameterCallback(encoder->codec, surfaceInput, encoder) == AV_ERR_OK;
+}
+
+bool DDPhoneEncoderInputStats(DDPhoneEncoder *encoder, uint32_t *requests, uint32_t *errors)
+{
+    *requests = atomic_load_explicit(&encoder->inputRequests, memory_order_relaxed);
+    *errors = atomic_load_explicit(&encoder->inputErrors, memory_order_relaxed);
+    return encoder->inputTrace;
+}
+#endif
+
+void DDPhoneEncoderRequestSync(DDPhoneEncoder *encoder)
+{
+    pthread_mutex_lock(&encoder->delivery);
+    OH_AVCodec *codec = encoder->state == DD_VIDEO_ACTIVE && encoder->encoding ? encoder->codec : NULL;
+    pthread_mutex_unlock(&encoder->delivery);
+    if (!codec) return;
+
+    // Never replay pictures captured before the handshake. Call outside the
+    // delivery lock because a codec may immediately invoke its callback.
+    OH_AVFormat *options = OH_AVFormat_Create();
+    if (!options) return;
+    if (OH_AVFormat_SetIntValue(options, OH_MD_KEY_REQUEST_I_FRAME, 1)) {
+        // Optional hint. Keep periodic keyframes on unsupported encoders.
+        (void)OH_VideoEncoder_SetParameter(codec, options);
+    }
+    OH_AVFormat_Destroy(options);
+}
 
 // All state transitions and delivery use the same mutex. After an end
 // notification no callback can publish another buffer from this session.
@@ -47,6 +104,9 @@ static void transition(DDPhoneEncoder *encoder, DDPhoneVideoState state, int32_t
 static void captureState(OH_AVScreenCapture *capture, OH_AVScreenCaptureStateCode state, void *context)
 {
     (void)capture;
+#ifdef DD_SHARE_LOG
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0, "DirectDeskShare", "capture state=%{public}d", (int)state);
+#endif
     switch (state) {
         case OH_SCREEN_CAPTURE_STATE_STARTED:
             transition(context, DD_VIDEO_ACTIVE, 0);
@@ -135,6 +195,9 @@ static int prepareCodec(DDPhoneEncoder *encoder, int32_t width, int32_t height, 
 {
     encoder->codec = OH_VideoEncoder_CreateByMime(OH_AVCODEC_MIMETYPE_VIDEO_AVC);
     if (!encoder->codec) return AV_ERR_UNSUPPORT;
+#ifdef DD_SHARE_INPUT_TRACE
+    traceSurfaceInput(encoder);
+#endif
     OH_AVFormat *format = OH_AVFormat_Create();
     if (!format) return AV_ERR_NO_MEMORY;
     const bool formatted = OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, width) &&

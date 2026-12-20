@@ -2,26 +2,13 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 var errDeviceReauthRequired = fmt.Errorf("%w 内置网络拒绝续延本机设备授权。", errReauthRequired)
 
-const (
-	deviceAuthLead   = 5 * time.Minute
-	deviceAuthRetry  = 30 * time.Second
-	deviceAuthWindow = 20 * time.Second
-)
-
-type deviceAuthClient interface {
-	DeviceAuthDeadline() time.Time
-	ExtendDeviceAuth(context.Context, string) error
-}
+const deviceAuthRetry = 30 * time.Second
 
 // Account token renewal and the tunnel's device session are separate. Ask
 // the server to extend the latter only with an already verified account grant.
@@ -61,20 +48,10 @@ func (r *deviceSessionRenewal) start(ctx context.Context, client deviceAuthClien
 func (r *deviceSessionRenewal) complete(err error) error {
 	r.cancel()
 	r.result, r.cancel = nil, nil
-	var reply interface{ GRPCStatus() *status.Status }
-	if errors.As(err, &reply) && status.Code(err) == codes.Unauthenticated && reply.GRPCStatus().Message() == "JWT already used" {
-		// A prior attempt may have completed before a reply was lost. Request
-		// a fresh verified credential on the next scheduled attempt.
-		return nil
-	}
-	switch status.Code(err) {
-	case codes.PermissionDenied, codes.Unauthenticated, codes.NotFound:
+	if deviceAuthRejected(err) {
 		return errDeviceReauthRequired
-	default:
-		// A temporarily unavailable or older server leaves the previous
-		// deadline in force. The client must not invent a new one.
-		return nil
 	}
+	return nil
 }
 
 func (r *deviceSessionRenewal) stop() {

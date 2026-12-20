@@ -16,6 +16,7 @@ import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
@@ -155,11 +156,23 @@ public final class PhoneScreenShare extends Service {
     };
 
     private final Runnable checkConnection = new Runnable() {
+        private final ScreenSync sync = new ScreenSync();
+
         @Override public void run() {
             if (cancelled) return;
             int state = PhoneNetwork.screenShareStatus(permit);
-            if (state >= 4) cancelShare();
-            else capture.postDelayed(this, 250);
+            if (state >= 4) { cancelShare(); return; }
+            boolean live = state == 3 && started && encoder != null;
+            long missingAt = live ? PhoneNetwork.screenSyncDemand(permit) : -1;
+            if (sync.request(missingAt, android.os.SystemClock.elapsedRealtime()) && !cancelled) {
+                Bundle parameters = new Bundle();
+                parameters.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                try { encoder.setParameters(parameters); }
+                catch (RuntimeException unsupported) {
+                    // The periodic keyframes remain enabled on older devices.
+                }
+            }
+            if (!cancelled) capture.postDelayed(this, 100);
         }
     };
 

@@ -161,7 +161,7 @@ func (l *link) checkedSession(t sessionToken, refresh *cloudRefresh, rejectedAcc
 	} else {
 		if !rejectedAccess && reusableCloudAccess(t) {
 			err = verifyRenewedAt(l.ctx, l.management(), t, t, !l.sessionOnly)
-			if !errors.Is(err, errReauthRequired) {
+			if !errors.Is(err, errDirectoryUnauthorized) {
 				return t, err
 			}
 		}
@@ -206,7 +206,7 @@ func accountError(err error) response {
 		} else if errors.Is(err, errDeviceReauthRequired) {
 			r.Reason = "device_session_rejected"
 		}
-	case errors.Is(err, errTemporarilyUnavailable):
+	case errors.Is(err, errTemporarilyUnavailable), directoryRejected(err):
 		r.Code, r.Message = "temporarily_unavailable", errTemporarilyUnavailable.Error()
 	}
 	return r
@@ -238,7 +238,7 @@ func verifyRenewedAt(ctx context.Context, management string, previous, next sess
 		return errors.New("无法重新确认设备归属。")
 	}
 	owner, err := currentOwnerAt(ctx, management, next.Access)
-	if err != nil && !errors.Is(err, errTemporarilyUnavailable) {
+	if err != nil && !errors.Is(err, errTemporarilyUnavailable) && !directoryRejected(err) {
 		return err
 	}
 	if err == nil && owner != previous.Owner {
@@ -456,7 +456,7 @@ func (l *link) resumableGrant() sessionToken {
 func (l *link) directoryPeers(refresh *cloudRefresh) ([]directoryPeer, error) {
 	var peers []directoryPeer
 	err := readAPIAt(l.ctx, l.management(), l.token.Access, "/api/peers", &peers)
-	if errors.Is(err, errReauthRequired) && l.native == nil {
+	if errors.Is(err, errDirectoryUnauthorized) && l.native == nil && !refresh.attempted {
 		if err := l.advanceDirectorySession(refresh, directoryRenewalRejected); err != nil {
 			return nil, err
 		}

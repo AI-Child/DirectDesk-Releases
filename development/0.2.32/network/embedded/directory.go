@@ -95,6 +95,22 @@ func checkLocalRegistration(owner string, local netip.Addr, peers []directoryPee
 	return nil
 }
 
+// A directory can reject the bearer without knowing whether the issuer has
+// revoked the refresh grant. Keep these separate from outages: neither error
+// permits a grace period for an existing stream.
+var (
+	errDirectoryUnauthorized = errors.New("设备目录未接受当前访问凭据。")
+	errDirectoryForbidden    = errors.New("设备目录尚未允许访问。")
+	errOwnerUnconfirmed      = errors.New("账号服务暂未返回完整的账号信息。")
+)
+
+func directoryRejected(err error) bool {
+	// A malformed owner reply must close access without discarding an
+	// already rotated grant or permitting the stale-directory grace period.
+	return errors.Is(err, errDirectoryUnauthorized) || errors.Is(err, errDirectoryForbidden) ||
+		errors.Is(err, errOwnerUnconfirmed)
+}
+
 func readAPI(ctx context.Context, token, path string, out any) error {
 	return readAPIAt(ctx, cloud, token, path, out)
 }
@@ -114,7 +130,10 @@ func readAPIAt(ctx context.Context, management, token, path string, out any) err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
-		return errReauthRequired
+		return errDirectoryUnauthorized
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return errDirectoryForbidden
 	}
 	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 && resp.StatusCode < 600 {
 		return errTemporarilyUnavailable
@@ -126,10 +145,10 @@ func readAPIAt(ctx context.Context, management, token, path string, out any) err
 	if isTemporaryNetworkError(err) {
 		return errTemporarilyUnavailable
 	}
-	if err != nil || len(data) > 8<<20 {
-		return errors.New("无法核验设备目录响应。")
-	}
-	if json.Unmarshal(data, out) != nil {
+	if err != nil || len(data) > 8<<20 || json.Unmarshal(data, out) != nil {
+		if path == "/api/users/current" {
+			return errOwnerUnconfirmed
+		}
 		return errors.New("无法核验设备目录响应。")
 	}
 	return nil
@@ -149,8 +168,11 @@ func currentOwnerAt(ctx context.Context, management, token string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if user.ID == "" || user.Blocked || user.Pending {
+	if user.Blocked || user.Pending {
 		return "", errors.New("账号服务未确认当前用户，无法加载设备。")
+	}
+	if strings.TrimSpace(user.ID) == "" {
+		return "", errOwnerUnconfirmed
 	}
 	return user.ID, nil
 }

@@ -174,6 +174,7 @@ export async function renewPhoneSession(old:PhoneSession):Promise<PhoneSession> 
 }
 
 export const PHONE_DIRECTORY_AUTH_REJECTED = 'PhoneDirectoryAuthRejected';
+export const PHONE_DIRECTORY_FORBIDDEN = 'PhoneDirectoryForbidden';
 
 function directoryAuthError(): Error {
   const error = new Error('本机账号需要重新验证。');
@@ -185,6 +186,11 @@ async function directory(path: string, session: PhoneSession): Promise<string> {
   if (Date.now() >= session.until) throw directoryAuthError();
   const res = await request(management+path, '', session.access);
   if (res.status === 401) throw directoryAuthError();
+  if (res.status === 403) {
+    const error = new Error('当前无法访问设备目录。');
+    error.name = PHONE_DIRECTORY_FORBIDDEN;
+    throw error;
+  }
   if (res.status !== 200) throw new Error('账号服务未能返回设备目录，请稍后刷新。');
   return res.body;
 }

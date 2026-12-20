@@ -28,7 +28,7 @@ func reply(endpoint string, err error) *C.char {
 		return C.CString("!reauth")
 	case errors.Is(err, errIdentity):
 		return C.CString("!peer-identity")
-	case errors.Is(err, errUnavailable):
+	case errors.Is(err, errUnavailable), errors.Is(err, errAccess):
 		return C.CString("!management-unavailable")
 	case errors.Is(err, errRoute), errors.Is(err, context.DeadlineExceeded):
 		return C.CString("!route-unavailable")
@@ -40,7 +40,7 @@ func reply(endpoint string, err error) *C.char {
 //export DirectDeskPhoneStart
 func DirectDeskPhoneStart(dir, token *C.char, until C.int64_t) *C.char {
 	if dir == nil || token == nil {
-		return reply("", errAccount)
+		return reply("", errAccess)
 	}
 	return reply(startPhone(C.GoString(dir), C.GoString(token), time.UnixMilli(int64(until))))
 }
@@ -171,6 +171,21 @@ func DirectDeskPhoneVideoFrame(id C.uint64_t, data *C.uint8_t, size C.size_t, co
 	if share := lookupPhoneVideo(uint64(id)); share != nil && data != nil && size <= phoneVideoMaxFrameBytes &&
 		share.media.enqueue(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size)), config != 0, keyframe != 0) {
 		return 1
+	}
+	return 0
+}
+
+//export DirectDeskPhoneVideoProgress
+func DirectDeskPhoneVideoProgress(id C.uint64_t, pictures, written *C.uint32_t) C.int {
+	if pictures == nil || written == nil {
+		return 0
+	}
+	if share := lookupPhoneVideo(uint64(id)); share != nil {
+		output, sent, waiting := share.media.progress()
+		*pictures, *written = C.uint32_t(output), C.uint32_t(sent)
+		if waiting {
+			return 1
+		}
 	}
 	return 0
 }

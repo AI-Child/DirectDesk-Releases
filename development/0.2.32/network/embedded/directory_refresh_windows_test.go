@@ -114,19 +114,20 @@ func TestCloudDirectoryRefreshOn401(t *testing.T) {
 	}{
 		{name: "peer_401_rechecks_owner_retries_peers", first: 401, grant: 200, owner: 200, ownerID: "fixture-owner", second: 200, posts: 1, peerGets: 2, rotated: true},
 		{name: "startup_owner_401_then_peers", startup: true, first: 401, grant: 200, owner: 200, ownerID: "fixture-owner", second: 200, posts: 1, peerGets: 1, rotated: true},
-		{name: "startup_and_peers_both_rejected", startup: true, first: 401, grant: 200, owner: 200, ownerID: "fixture-owner", second: 401, posts: 1, peerGets: 1, wantCode: "reauth_required", rotated: true},
-		{name: "peers_reject_new_access", first: 401, grant: 200, owner: 200, ownerID: "fixture-owner", second: 401, posts: 1, peerGets: 2, wantCode: "reauth_required", rotated: true},
+		{name: "startup_and_peers_both_rejected", startup: true, first: 401, grant: 200, owner: 200, ownerID: "fixture-owner", second: 401, posts: 1, peerGets: 1, wantCode: "temporarily_unavailable", rotated: true},
+		{name: "peers_reject_new_access", first: 401, grant: 200, owner: 200, ownerID: "fixture-owner", second: 401, posts: 1, peerGets: 2, wantCode: "temporarily_unavailable", rotated: true},
 		{name: "renewed_owner_differs", first: 401, grant: 200, owner: 200, ownerID: "different-owner", posts: 1, peerGets: 1, wantCode: "denied"},
-		{name: "fresh_owner_401", first: 401, grant: 200, owner: 401, posts: 1, peerGets: 1, wantCode: "reauth_required"},
+		{name: "fresh_owner_401", first: 401, grant: 200, owner: 401, posts: 1, peerGets: 1, wantCode: "temporarily_unavailable", rotated: true},
+		{name: "fresh_owner_403", first: 401, grant: 200, owner: 403, posts: 1, peerGets: 1, wantCode: "temporarily_unavailable", rotated: true},
 		{name: "issuer_rejects_grant", first: 401, grant: 400, posts: 1, peerGets: 1, wantCode: "reauth_required"},
 		{name: "no_grant", first: 401, noGrant: true, peerGets: 1, wantCode: "reauth_required"},
-		{name: "forbidden", first: 403, peerGets: 1, wantCode: "denied"},
+		{name: "forbidden", first: 403, peerGets: 1, wantCode: "temporarily_unavailable"},
 		{name: "service_unavailable", first: 503, peerGets: 1, wantCode: "temporarily_unavailable"},
 		{name: "directory_request_timeout", first: 408, peerGets: 1, wantCode: "temporarily_unavailable"},
 		{name: "owner_timeout_before_refresh", startup: true, first: 408, wantCode: "temporarily_unavailable"},
 		{name: "owner_timeout_after_rotation", first: 401, grant: 200, owner: 408, posts: 1, peerGets: 1, wantCode: "temporarily_unavailable", rotated: true},
 		{name: "network_timeout", first: -1, peerGets: 1, wantCode: "temporarily_unavailable"},
-		{name: "startup_owner_forbidden", startup: true, first: 403, wantCode: "denied"},
+		{name: "startup_owner_forbidden", startup: true, first: 403, wantCode: "temporarily_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old, _, _ := recoverySessions(t)
@@ -232,7 +233,7 @@ func TestCloudDirectoryRefreshOn401(t *testing.T) {
 			} else if saved != old {
 				t.Fatal("denial changed protected session")
 			}
-			if tc.name == "startup_owner_401_then_peers" || tc.name == "owner_timeout_after_rotation" {
+			if tc.rotated {
 				checkNextCloudResume(t, saved, refresh.getProvider)
 			}
 		})

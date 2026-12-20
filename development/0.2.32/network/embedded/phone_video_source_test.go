@@ -107,6 +107,9 @@ func TestPhoneVideoSourceRecoversAfterLiveQueueFills(t *testing.T) {
 		})
 	}()
 	waitForLivePhoneSource(t, source)
+	if encoded, sent, needsSync := source.progress(); encoded != 0 || sent != 0 || !needsSync {
+		t.Fatalf("a new transport needs fresh video: %d/%d, sync %t", encoded, sent, needsSync)
+	}
 	if !source.enqueue([]byte("initial keyframe"), false, true) {
 		t.Fatal("keyframe was rejected")
 	}
@@ -122,6 +125,9 @@ func TestPhoneVideoSourceRecoversAfterLiveQueueFills(t *testing.T) {
 	}
 	if !source.authorized() || len(source.frames) != 0 {
 		t.Fatal("the backlog should be empty while waiting for a new keyframe")
+	}
+	if encoded, sent, needsSync := source.progress(); encoded != 1+phoneVideoQueueSize*4 || sent != 0 || !needsSync {
+		t.Fatalf("dropped pictures counted as writes or missing keyframe demand: %d/%d, sync %t", encoded, sent, needsSync)
 	}
 	if !source.enqueue([]byte("fresh keyframe"), false, true) ||
 		!source.enqueue([]byte("fresh dependent frame"), false, false) {
@@ -144,6 +150,38 @@ func TestPhoneVideoSourceRecoversAfterLiveQueueFills(t *testing.T) {
 	source.finish(phoneVideoStopped)
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("resumed producer did not stop after revocation: %v", err)
+	}
+	if encoded, sent, needsSync := source.progress(); encoded != 3+phoneVideoQueueSize*4 || sent != 3 || needsSync {
+		t.Fatalf("expected three complete picture writes and no further requests: %d/%d, sync %t", encoded, sent, needsSync)
+	}
+}
+
+func TestPhoneSourceMissedReconnectAndFailedWrite(t *testing.T) {
+	source := newPhoneVideoSource(t.Context())
+	defer source.finish(phoneVideoStopped)
+	if !source.approve() {
+		t.Fatal("share approval failed")
+	}
+	ctx, cancel := context.WithTimeout(source.ctx, 2*time.Second)
+	defer cancel()
+	failed := errors.New("test picture write failed")
+	for i := uint32(0); i < 2; i++ {
+		done := make(chan error, 1)
+		go func() {
+			done <- source.produce(ctx, func([]byte, bool) error { return failed })
+		}()
+		waitForLivePhoneSource(t, source)
+		if encoded, sent, sync := source.progress(); encoded != i || sent != 0 || !sync {
+			t.Fatalf("new connection without fresh keyframe demand: %d/%d, sync %t", encoded, sent, sync)
+		}
+		if !source.enqueue([]byte("picture"), false, true) || <-done != failed {
+			t.Fatal("expected transport write failure")
+		}
+		if _, sent, sync := source.progress(); sent != 0 || sync {
+			t.Fatal("failed transport write was counted or a keyframe was still missing")
+		}
+		// No monitor poll in the connecting state.
+		source.resetTransport()
 	}
 }
 

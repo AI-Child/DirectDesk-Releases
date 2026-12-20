@@ -229,6 +229,16 @@ func (h *liveRouteHealth) reviewed(now time.Time, request liveReview, outcome st
 		return
 	}
 	h.observedSlowStandby = false
+	// A full set of similar standby replies is evidence of reachability.
+	// While video still misses its target, remeasure off-path without
+	// treating a tie as an outage or moving the stream. Keep flap backoff.
+	if outcome == "standby-similar" && request.playerRTT > desktopTargetRTT &&
+		h.directRetry <= liveRecoveryCheck && h.backoff <= time.Minute {
+		h.followUpSlowDirect = false
+		h.nextExplore = now.Add(liveRecoveryCheck)
+		h.nextReview = now.Add(liveHealthWindow)
+		return
+	}
 	switch outcome {
 	case "healthy":
 		h.reviewSlowDirectEarly = h.pathKnown && h.pathDirect
@@ -242,7 +252,9 @@ func (h *liveRouteHealth) reviewed(now time.Time, request liveReview, outcome st
 		if outcome == "direct" {
 			h.reviewSlowDirectEarly = true
 			h.directSince = now
-			h.nextExplore = now.Add(liveStablePeriod)
+			// A successful handover has no media baseline yet. Reuse the
+			// startup window. Healthy direct video only needs a local check.
+			h.nextExplore = now.Add(liveRecoveryCheck)
 			return
 		}
 		// A recently recovered direct path that immediately deteriorates again

@@ -38,6 +38,8 @@ type phoneViewSession struct {
 type phoneViewTrace struct {
 	firstPacket func()
 	firstFrame  func(int, int)
+	idleChanged func(bool)
+	idle        bool
 	touch       func(uint32, phoneGesture)
 	hasPicture  bool
 	pending     string
@@ -45,7 +47,7 @@ type phoneViewTrace struct {
 }
 
 func (t *phoneViewTrace) Write(data []byte) (int, error) {
-	for chunk, rest, newline := strings.Cut(string(data), "\n"); t.firstPacket != nil || t.firstFrame != nil || t.touch != nil; chunk, rest, newline = strings.Cut(rest, "\n") {
+	for chunk, rest, newline := strings.Cut(string(data), "\n"); t.firstPacket != nil || t.firstFrame != nil || t.touch != nil || t.idleChanged != nil; chunk, rest, newline = strings.Cut(rest, "\n") {
 		if !t.discarding && len(t.pending)+len(chunk) <= 128 {
 			t.pending += chunk
 		} else {
@@ -67,6 +69,16 @@ func (t *phoneViewTrace) Write(data []byte) (int, error) {
 					t.firstFrame(width, height)
 					t.firstFrame = nil
 					t.hasPicture = true
+				}
+			}
+			// The player knows when it actually presented a picture. Heartbeats
+			// and transport reconnects alone are not evidence of fresh video.
+			if t.hasPicture && t.idleChanged != nil && len(fields) == 1 &&
+				(fields[0] == "frame-idle" || fields[0] == "frame-resumed") {
+				idle := fields[0] == "frame-idle"
+				if idle != t.idle {
+					t.idle = idle
+					t.idleChanged(idle)
 				}
 			}
 			if t.hasPicture && t.touch != nil && len(fields) == 7 && fields[0] == "phone-gesture" {
@@ -155,6 +167,12 @@ func (l *link) openPhoneView(id string) error {
 			}, func(width, height int) {
 				l.emit(response{Kind: "phoneViewFirstFrame", ID: id, PhoneViewID: session.requestID,
 					FrameWidth: width, FrameHeight: height})
+			}, func(idle bool) {
+				kind := "phoneViewResumed"
+				if idle {
+					kind = "phoneViewIdle"
+				}
+				l.emit(response{Kind: kind, ID: id, PhoneViewID: session.requestID})
 			})
 		kind, message := "phoneViewClosed", ""
 		if err != nil && ctx.Err() == nil {
@@ -172,7 +190,7 @@ func (l *link) openPhoneView(id string) error {
 
 func playPhoneView(parent context.Context, player string, network phoneVideoNetwork,
 	self netip.Addr, target binding, invitation phoneVideoInvitation, trace io.Writer, viewing func() bool,
-	connected, firstPacket func(), firstFrame func(int, int)) error {
+	connected, firstPacket func(), firstFrame func(int, int), idleChanged func(bool)) error {
 	ctx, stop := context.WithCancelCause(parent)
 	defer stop(nil)
 	process := exec.CommandContext(ctx, player)
@@ -189,6 +207,10 @@ func playPhoneView(parent context.Context, player string, network phoneVideoNetw
 		close(firstFrameReady)
 		if firstFrame != nil && ctx.Err() == nil {
 			firstFrame(width, height)
+		}
+	}, idleChanged: func(idle bool) {
+		if idleChanged != nil && ctx.Err() == nil {
+			idleChanged(idle)
 		}
 	}, touch: gestures.offer}
 	playerOutput := io.MultiWriter(trace, rendered)

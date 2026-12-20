@@ -42,7 +42,7 @@ def compile_engine(work, compiler, ndk, output, platform, account_config=None):
                          (ROOT / 'network/embedded/rtt.go', 'rtt.go'),
                          (ROOT / 'network/embedded/personal_sync.go', 'personal_sync.go')]:
         shutil.copyfile(source, target / name)
-    for name in ('paired_route.go','peer_path.go','route_quality.go','route_health.go','standby_probe.go','path_recovery.go',
+    for name in ('device_auth.go','paired_route.go','peer_path.go','route_quality.go','route_health.go','standby_probe.go','path_recovery.go',
                  'path_recovery_fresh.go','file_wire.go','file_inbox.go','phone_video.go','phone_video_source.go'):
         shutil.copyfile(ROOT / 'network/embedded' / name, target / name)
     output.parent.mkdir(exist_ok=True, parents=True)

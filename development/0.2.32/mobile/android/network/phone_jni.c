@@ -21,6 +21,7 @@ extern int DirectDeskPhoneVideoEnableTouch(uint64_t);
 extern int DirectDeskPhoneVideoPollTouch(uint64_t, uint16_t *);
 extern int DirectDeskPhoneVideoFrame(uint64_t, uint8_t *, size_t, int, int);
 extern uint32_t DirectDeskPhoneVideoStatus(uint64_t);
+extern int DirectDeskPhoneVideoProgress(uint64_t, uint32_t *, uint32_t *);
 extern void DirectDeskPhoneVideoStop(uint64_t);
 
 static jstring return_result(JNIEnv *env, char *result) {
@@ -239,6 +240,14 @@ JNIEXPORT jint JNICALL Java_com_directdesk_network_PhoneNetwork_screenShareStatu
     (void)env;
     (void)type;
     return (jint)DirectDeskPhoneVideoStatus((uint64_t)permit);
+}
+
+JNIEXPORT jlong JNICALL Java_com_directdesk_network_PhoneNetwork_screenSyncDemand(
+    JNIEnv *env, jclass type, jlong permit) {
+    (void)env;
+    (void)type;
+    uint32_t pictures = 0, written = 0;
+    return DirectDeskPhoneVideoProgress((uint64_t)permit, &pictures, &written) ? (jlong)pictures : -1;
 }
 
 JNIEXPORT void JNICALL Java_com_directdesk_network_PhoneNetwork_stopScreenShare(

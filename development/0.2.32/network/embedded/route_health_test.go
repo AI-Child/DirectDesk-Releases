@@ -135,3 +135,98 @@ func TestStableDirectChecksStandbyAfterSustainedSmallSlowdown(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveReachableDirectRecheckedBeforeBackoff(t *testing.T) {
+	start := time.Unix(8000, 0)
+	for _, activeDirect := range []bool{false, true} {
+		var h liveRouteHealth
+		h.observePath(start, activeDirect)
+		var delays []time.Duration
+		var last time.Duration
+		for elapsed := time.Duration(0); elapsed <= 6*time.Minute; elapsed += 2 * time.Second {
+			now := start.Add(elapsed)
+			req, due := h.observe(now, 9)
+			if !due {
+				continue
+			}
+			if !req.explore || !req.compareDirect {
+				t.Fatalf("missing comparison: %+v", req)
+			}
+			outcome := reviewLiveRoute(t.Context(), req, func() routeReading {
+				return routeReading{known: true, routeQuality: routeQuality{direct: activeDirect, samples: []int{9, 9, 9}}}
+			}, func(direct bool) ([]int, bool) {
+				if direct == activeDirect {
+					t.Fatal("wrong standby")
+				}
+				return []int{9, 9, 9}, true
+			}, func(bool) (func(bool) bool, bool) { t.Fatal("no gain should never move video"); return nil, false }, func() bool { return true })
+			if outcome != "standby-similar" {
+				t.Fatal(outcome)
+			}
+			h.reviewed(now, req, outcome)
+			if last != 0 {
+				delays = append(delays, elapsed-last)
+			}
+			last = elapsed
+		}
+		t.Logf("on direct=%t, intervals %v, next %v", activeDirect, delays, h.nextExplore.Sub(start.Add(last)))
+		if len(delays) == 0 || h.nextExplore.Sub(start.Add(last)) != liveRecoveryCheck {
+			t.Error("a responsive spare inherited the offline retry delay")
+		}
+		for _, d := range delays {
+			if d != liveRecoveryCheck {
+				t.Errorf("unexpected delay %v", d)
+				break
+			}
+		}
+	}
+}
+
+func TestLiveDirectHandoverDoesNotAssumeMediaHealthy(t *testing.T) {
+	start := time.Unix(8000, 0)
+	for _, rtt := range []int{3, 12} {
+		var h liveRouteHealth
+		h.recoveredFromOutage(start, "direct")
+		for elapsed := time.Duration(0); elapsed <= liveStablePeriod; elapsed += 2 * time.Second {
+			now := start.Add(elapsed)
+			req, due := h.observe(now, rtt)
+			if !due {
+				continue
+			}
+			t.Logf("rtt=%d first assessment=%s compare=%t", rtt, elapsed, req.compareDirect)
+			if elapsed > liveRecoveryCheck || !req.explore || req.compareDirect != (rtt > desktopTargetRTT) {
+				t.Errorf("media check at %v: %+v", elapsed, req)
+			}
+			if req.compareDirect {
+				break
+			}
+			h.reviewed(now, req, "healthy")
+			if h.nextExplore != now.Add(liveStablePeriod) {
+				t.Fatal("healthy direct did not settle")
+			}
+			break
+		}
+		if h.last.After(start.Add(liveRecoveryCheck)) {
+			t.Error("no prompt assessment")
+		}
+	}
+}
+
+func TestLiveSimilarSparePreservesSafetyDelays(t *testing.T) {
+	start := time.Unix(8000, 0)
+	for _, tc := range []struct {
+		flap   bool
+		player int
+	}{{true, 9}, {false, 4}, {false, 0}} {
+		var h liveRouteHealth
+		if tc.flap {
+			h.reviewed(start, liveReview{}, "direct")
+			h.reviewed(start.Add(time.Second), liveReview{}, "relay")
+		}
+		now := start.Add(time.Minute)
+		h.reviewed(now, liveReview{explore: true, playerRTT: tc.player}, "standby-similar")
+		if h.nextExplore.Before(now.Add(2 * liveRecoveryCheck)) {
+			t.Fatal("unstable route or healthy player lost backoff")
+		}
+	}
+}

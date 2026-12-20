@@ -1,5 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "encoder.h"
+#include "progress.h"
+#ifdef DD_SHARE_LOG
+#include <hilog/log.h>
+#endif
 #include <napi/native_api.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -11,18 +15,23 @@ extern uint64_t DirectDeskPhoneVideoPrepare(char *peerID, char *invitation);
 extern char *DirectDeskPhoneVideoInvitation(char *peerID);
 extern void DirectDeskPhoneFree(char *value);
 extern int DirectDeskPhoneVideoApprove(uint64_t id);
+extern int DirectDeskPhoneVideoEnableTouch(uint64_t id);
+extern int DirectDeskPhoneVideoPollTouch(uint64_t id, uint16_t *out);
 extern int DirectDeskPhoneVideoFrame(uint64_t id, const uint8_t *data, size_t size, int config, int keyframe);
 extern void DirectDeskPhoneVideoStop(uint64_t id);
 extern uint32_t DirectDeskPhoneVideoStatus(uint64_t id);
+extern int DirectDeskPhoneVideoProgress(uint64_t id, uint32_t *pictures, uint32_t *written);
 
-enum ShareStatus { ShareWaiting = 1, ShareConnecting, ShareLive, ShareStopped, ShareFailed };
+enum ShareStatus { ShareWaiting = 1, ShareConnecting, ShareLive, ShareStopped, ShareFailed, SharePreparingPicture };
 
 typedef struct ScreenShare {
     uint64_t id;
     DDPhoneEncoder *encoder;
     pthread_t monitor;
     bool monitoring;
+    bool boardInput;
     atomic_bool captureFailed;
+    atomic_bool wrotePicture;
 } ScreenShare;
 
 typedef struct PrepareRequest {
@@ -69,13 +78,47 @@ static void *monitor(void *context)
     ScreenShare *share = context;
     const struct timespec pause = { .tv_nsec = 100000000 };
     struct timespec started;
+    DDFrameProgress progress = {0};
+#ifdef DD_SHARE_LOG
+    uint32_t previous = 0;
+    uint64_t nextReport = 0;
+#endif
     clock_gettime(CLOCK_MONOTONIC, &started);
     for (;;) {
         const uint32_t state = DirectDeskPhoneVideoStatus(share->id);
+#ifdef DD_SHARE_LOG
+        if (previous != state) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0, "DirectDeskShare", "transport state=%{public}u", state);
+            previous = state;
+        }
+#endif
         if (state >= ShareStopped || atomic_load(&share->captureFailed)) break;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const uint64_t nowMs = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        uint32_t pictures = 0, written = 0;
+        const bool missing = state == ShareLive &&
+            DirectDeskPhoneVideoProgress(share->id, &pictures, &written);
+        atomic_store(&share->wrotePicture, written != 0);
+        if (DDNeedSync(&progress, missing, pictures, nowMs)) {
+            DDPhoneEncoderRequestSync(share->encoder);
+        }
+#ifdef DD_SHARE_LOG
+        if (state == ShareLive && nowMs >= nextReport) {
+#ifdef DD_SHARE_INPUT_TRACE
+            uint32_t requests, errors;
+            const bool traced = DDPhoneEncoderInputStats(share->encoder, &requests, &errors);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0, "DirectDeskShare",
+                "surfaceTrace=%{public}d requests=%{public}u errors=%{public}u encoded=%{public}u written=%{public}u needSync=%{public}d",
+                (int)traced, requests, errors, pictures, written, (int)missing);
+#else
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0, "DirectDeskShare",
+                "encoded=%{public}u written=%{public}u needSync=%{public}d", pictures, written, (int)missing);
+#endif
+            nextReport = nowMs + 2000;
+        }
+#endif
         if (state == ShareWaiting) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
             if (now.tv_sec - started.tv_sec >= 40) break;
         }
         nanosleep(&pause, NULL);
@@ -169,6 +212,7 @@ static void prepared(napi_env env, napi_status status, void *data)
         if (current) {
             current->id = request->id;
             atomic_init(&current->captureFailed, false);
+            atomic_init(&current->wrotePicture, false);
             ready = true;
         }
     }
@@ -208,14 +252,20 @@ static napi_value prepare(napi_env env, napi_callback_info info)
 
 static napi_value start(napi_env env, napi_callback_info info)
 {
-    napi_value args[2];
-    size_t count = 2;
+    napi_value args[3];
+    size_t count = 3;
+    bool boardInput = false;
     int32_t width, height;
-    if (!current || current->encoder || napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok || count != 2 ||
+    if (!current || current->encoder || napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok || count != 3 ||
+        napi_get_value_bool(env, args[2], &boardInput) != napi_ok ||
         napi_get_value_int32(env, args[0], &width) != napi_ok || napi_get_value_int32(env, args[1], &height) != napi_ok ||
         width < 2 || width > 1920 || height < 2 || height > 1920 || width % 2 != 0 || height % 2 != 0) {
         return boolean(env, false);
     }
+    // This option is selected locally for a single, verified invitation.
+    // It authorizes only the board below, never device-wide input.
+    if (boardInput && !DirectDeskPhoneVideoEnableTouch(current->id)) return boolean(env, false);
+    current->boardInput = boardInput;
     current->encoder = DDPhoneEncoderStart(width, height, 30, 3000000, onVideo, onState, current);
     if (!current->encoder || pthread_create(&current->monitor, NULL, monitor, current) != 0) {
         closeShare(NULL);
@@ -223,6 +273,25 @@ static napi_value start(napi_env env, napi_callback_info info)
     }
     current->monitoring = true;
     return boolean(env, true);
+}
+
+static napi_value takeBoardGesture(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    napi_value result;
+    uint16_t values[5];
+    if (!current || !current->boardInput || !current->monitoring ||
+        atomic_load(&current->captureFailed) || !atomic_load(&current->wrotePicture) ||
+        !DirectDeskPhoneVideoPollTouch(current->id, values)) {
+        return napi_get_undefined(env, &result) == napi_ok ? result : NULL;
+    }
+    if (napi_create_array_with_length(env, 5, &result) != napi_ok) return NULL;
+    for (uint32_t i = 0; i < 5; ++i) {
+        napi_value field;
+        if (napi_create_uint32(env, values[i], &field) != napi_ok ||
+            napi_set_element(env, result, i, field) != napi_ok) return NULL;
+    }
+    return result;
 }
 
 static napi_value stop(napi_env env, napi_callback_info info)
@@ -240,6 +309,7 @@ static napi_value state(napi_env env, napi_callback_info info)
     uint32_t status = ShareStopped;
     if (current) {
         status = atomic_load(&current->captureFailed) ? ShareFailed : DirectDeskPhoneVideoStatus(current->id);
+        if (status == ShareLive && !atomic_load(&current->wrotePicture)) status = SharePreparingPicture;
     }
     return napi_create_uint32(env, status, &value) == napi_ok ? value : NULL;
 }
@@ -249,6 +319,7 @@ static napi_value init(napi_env env, napi_value exports)
     const napi_property_descriptor functions[] = {
         {.utf8name = "prepare", .method = prepare}, {.utf8name = "start", .method = start},
         {.utf8name = "pollInvitation", .method = pollInvitation},
+        {.utf8name = "takeBoardGesture", .method = takeBoardGesture},
         {.utf8name = "stop", .method = stop}, {.utf8name = "state", .method = state},
     };
     if (napi_add_env_cleanup_hook(env, closeShare, NULL) != napi_ok ||

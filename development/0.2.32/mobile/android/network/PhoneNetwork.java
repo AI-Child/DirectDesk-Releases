@@ -32,6 +32,8 @@ public final class PhoneNetwork {
     public static native boolean sendScreenFrame(long permit, ByteBuffer bytes, int offset, int size,
                                                 boolean config, boolean keyframe);
     public static native int screenShareStatus(long permit);
+    // Encoded picture count, or -1 when this transport needs no sync frame.
+    public static native long screenSyncDemand(long permit);
     public static native void stopScreenShare(long permit);
 
     public static boolean isLocalEndpoint(String address) {
