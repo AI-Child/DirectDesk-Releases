@@ -20,6 +20,7 @@ export struct PhoneAccountPanel {
   openPeer: (peer: PhonePeer, active: () => boolean) => Promise<boolean> = async () => false;
   @State private choosingBackground: boolean = false;
   @State private fileInboxOpen: boolean = false;
+  @State private sharePreviewOpen: boolean = false;
   @State private aliasId: string = '';
   @State private aliasDraft: string = '';
   @State private aliasNames: Record<string, string> = {};
@@ -28,24 +29,55 @@ export struct PhoneAccountPanel {
   private localAddress: string = '';
   private presenceTimer: number = -1;
   private readingPresence: boolean = false;
+  private offlinePolls: number = 0;
+  private nextRepairAt: number = 0;
+  private canRepairNetwork(): boolean {
+    return this.signedIn && !this.busy && !this.opening && !this.selectedId &&
+      !this.fileInboxOpen && !this.sharePreviewOpen;
+  }
   private async updatePresence(): Promise<void> {
     const session = this.session;
     const owner = this.ownerId;
     const generation = this.joinGeneration;
+    const attempt = this.attempt;
+    const idle = this.canRepairNetwork();
     if (!session || !owner || !this.localAddress || this.busy || this.readingPresence || !this.signedIn) return;
     this.readingPresence = true;
     try {
       let verifiedOwner = '';
       const peers = await phoneDevices(session, (value: string) => { verifiedOwner = value; });
-      if (this.session !== session || generation !== this.joinGeneration || owner !== verifiedOwner) return;
+      if (this.session !== session || generation !== this.joinGeneration || owner !== verifiedOwner || this.ownerId !== owner) {
+        this.offlinePolls = 0;
+        return;
+      }
       const mine = peers.find((peer: PhonePeer) => peer.address === this.localAddress);
-      if (mine) this.selfId = mine.id;
+      if (mine && !this.selfId) this.selfId = mine.id;
       const others = peers.filter((peer: PhonePeer) => peer.address !== this.localAddress);
       if (JSON.stringify(others) !== JSON.stringify(this.devices)) {
         this.devices = others;
         this.readAliases();
       }
+      // A valid directory session may outlive the native link after the app resumes.
+      // Never infer a disconnect from a missing device, a rejected login or a newly assigned IP.
+      if (mine && mine.id === this.selfId && mine.online) this.nextRepairAt = 0;
+      if (!mine || mine.id !== this.selfId || mine.online || !mine.disconnected ||
+          !idle || !this.canRepairNetwork() || attempt !== this.attempt || Date.now() < this.nextRepairAt ||
+          session.ownerPending || session.until <= Date.now() + 30000) {
+        this.offlinePolls = 0;
+        return;
+      }
+      if (++this.offlinePolls < 2) return;
+      this.offlinePolls = 0;
+      this.nextRepairAt = Date.now() + 120000;
+      this.note = '手机连接已中断，正在重新接入…';
+      await leavePhoneNetwork();
+      if (this.session !== session || generation !== this.joinGeneration || owner !== this.ownerId ||
+          attempt !== this.attempt || !this.canRepairNetwork()) return;
+      this.paths = {};
+      this.localAddress = '';
+      await this.join(session, generation, 5000);
     } catch (error) {
+      this.offlinePolls = 0;
       if (this.session !== session || generation !== this.joinGeneration || !this.signedIn) return;
       const failure = error as Error;
       // Preserve selection on a network interruption. A refused account must
@@ -158,6 +190,7 @@ export struct PhoneAccountPanel {
     this.renewalTimer=setTimeout(()=>{if(this.session===s && this.signedIn)this.refresh();},delay);
   }
   private resetJoin():void {
+    this.offlinePolls = 0;
     this.joinGeneration++;
     clearTimeout(this.retryJoinTimer);
   }
@@ -212,6 +245,7 @@ export struct PhoneAccountPanel {
   }
   aboutToDisappear(): void { this.cancel(); clearInterval(this.profileTimer); clearInterval(this.presenceTimer); }
   private cancel(): void {
+    this.nextRepairAt = 0;
     this.resetJoin();
     clearTimeout(this.renewalTimer);
     clearTimeout(this.restoreTimer);

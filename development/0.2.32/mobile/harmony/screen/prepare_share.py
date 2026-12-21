@@ -83,7 +83,6 @@ export default screen;
         ("@Component\nexport struct PhoneAccountPanel", "import { PhoneScreenInvite, PhoneScreenShare } from './PhoneScreenShare';\n\n"
          "@Component\nexport struct PhoneAccountPanel"),
         ("  @State private fileInboxOpen: boolean = false;", "  @State private fileInboxOpen: boolean = false;\n"
-         "  @State private sharePreviewOpen: boolean = false;\n"
          "  @State private shareBoardInput: boolean = false;\n"
          "  @State private invitedSharePeer: string = '';\n"
          "  @State private shareInvitation: string = '';"),

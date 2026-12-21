@@ -38,7 +38,7 @@ interface Peer {
 }
 export interface PhoneGrant { secret: string; code: string; interval: number; until: number; }
 export interface PhoneSession { access: string; until: number; receivedAt?:number; refresh?:string; owner?:string; ownerPending?:boolean; }
-export interface PhonePeer { kind?:string; id: string; name: string; online: boolean; address: string; }
+export interface PhonePeer { kind?:string; id: string; name: string; online: boolean; disconnected?: boolean; address: string; }
 export interface PhoneTokenStep { state: string; session?: PhoneSession; }
 interface Reply { status: number; body: string; }
 
@@ -230,7 +230,8 @@ export async function phoneDevices(session: PhoneSession, verifiedOwner?: (id: s
     const name = p.hostname.substring(11);
     if (!name) continue;
     seen.add(p.id);
-    devices.push({ id:p.id, name:name,kind:deviceKind(p.os || '',name), address:typeof p.ip === 'string' ? p.ip : '', online:p.connected === true && !p.login_expired });
+    devices.push({ id:p.id, name:name,kind:deviceKind(p.os || '',name), address:typeof p.ip === 'string' ? p.ip : '',
+      online:p.connected === true && !p.login_expired, disconnected:p.connected === false && p.login_expired === false });
   }
   if (verifiedOwner) verifiedOwner(owner);
   return devices;

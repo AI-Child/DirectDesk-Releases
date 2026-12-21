@@ -185,6 +185,12 @@ async function main() {
   await assert.rejects(()=>service.phoneDevices(renewed),{name:'PhoneDirectoryForbidden'});
   transport=async ()=>({responseCode:503,result:'unavailable'});
   await assert.rejects(()=>service.phoneDevices(renewed),err=>err.name!==service.PHONE_DIRECTORY_AUTH_REJECTED);
+  const offlineRow={id:'mine',hostname:'directdesk-phone-x7',user_id:'owner',connected:false,login_expired:false};
+  transport=async url=>({responseCode:200,result:JSON.stringify(url.endsWith('/users/current') ? {id:'owner'} :
+    [offlineRow,{...offlineRow,id:'expired',login_expired:true},{...offlineRow,id:'unknown',connected:undefined},
+      {...offlineRow,id:'pending',approval_required:true},{...offlineRow,id:'foreign',user_id:'someone'}])});
+  const rows=await service.phoneDevices({...renewed,owner:'owner'});
+  assert.deepEqual(Array.from(rows,p=>p.disconnected),[true,false,false]);
   const calls = [];
   const storage = {
     savePhoneAccount:async (_,value)=>{assert.equal(value.access,session.access);calls.push('save');},
@@ -318,6 +324,48 @@ async function main() {
   console.log('PASS background 401 renewal, 403 roster removal without logout, transient failure and stale poll cancellation');
   storage.currentPhoneSession=async (_,value)=>value;
 
+  // The panel can outlive its network connection after a background/foreground cycle.
+  // A working directory alone is insufficient evidence that the phone is reachable.
+  const idle = new PhoneAccountPanel();
+  idle.getUIContext=ui.getUIContext;
+  idle.session=refreshable;idle.signedIn=true;idle.ownerId='owner';idle.busy=false;
+  idle.localAddress='100.64.0.7';idle.selfId='mine';
+  const self={id:'mine',address:idle.localAddress,online:false,disconnected:true};
+  let observed=self, stops=0,starts=0;
+  const beforeRecoveryClear=calls.filter(c=>c==='clear').length;
+  account.phoneDevices=async (_,owner)=>{owner('owner');return [observed,{id:'pc',online:true}];};
+  const net=panelImports['../service/network/PhoneNetwork'];
+  net.leavePhoneNetwork=async()=>{stops++;return '';};
+  net.joinPhoneNetwork=async(_,v)=>{assert.equal(v,refreshable);starts++;return self.address;};
+  const pollTwice=async()=>{await idle.updatePresence();await idle.updatePresence();};
+  await idle.updatePresence();
+  assert.equal(stops,0,'one offline snapshot cannot restart the phone');
+  for(const transient of [{...self,online:true,disconnected:false},{...self,id:'another'},
+        {...self,disconnected:false},{...self,address:'100.64.0.8'}]){
+    observed=transient;await pollTwice();assert.equal(stops,0);
+  }
+  observed=self;
+  for(const flag of ['sharePreviewOpen','fileInboxOpen','opening','selectedId']){
+    idle[flag]=true;await pollTwice();idle[flag]='';assert.equal(stops,0);
+  }
+  await pollTwice();
+  assert.equal(stops,1,'a confirmed idle phone must drop the stale engine');
+  assert.equal(starts,1);assert.equal(idle.localAddress,self.address);
+  assert.equal(idle.signedIn,true);assert.equal(idle.session,refreshable);
+  await pollTwice();assert.equal(stops,1,'repeated offline snapshots must back off');
+  observed={...self,online:true,disconnected:false};await idle.updatePresence();
+  observed=self;await idle.updatePresence();
+  let finishStop;
+  net.leavePhoneNetwork=()=>new Promise(resolve=>{finishStop=resolve;});
+  const interrupted=idle.updatePresence();
+  await new Promise(resolve=>setImmediate(resolve));
+  idle.cancel();
+  finishStop('');
+  await interrupted;
+  assert.equal(starts,1,'a canceled panel cannot rejoin a previous session');
+  assert.equal(calls.filter(c=>c==='clear').length,beforeRecoveryClear);
+  console.log('PASS idle self-offline repair, no restart for busy sessions, ambiguous identity or a single stale poll');
+
   const memory = new Map();
   let exchanges=0;
   let ownerChecks=0;
@@ -382,6 +430,23 @@ async function main() {
     assert.equal(ownerChecks,0);
     await clearPhoneAccount({});
     console.log('PASS stored sign-in written by the previous source is read on reopening by the current source.');
+    // The installed desktop currently reports a limited grant. Upgrading must
+    // neither discard its remaining lifetime nor turn it into an indefinite grant.
+    await previousStore.savePhoneAccount({}, {...short,refresh:undefined});
+    const currentStore=compile('PhoneAccountStore',{...storeModules,'./PhoneAccount':service},
+      false,{Date:{now:()=>now}});
+    const limited=await currentStore.savedPhoneAccount({});
+    const originalTime=now;
+    now=limited.until-1;
+    assert.equal(limited.refresh,undefined);
+    assert.equal(limited.until,short.until);
+    assert.equal(await currentStore.currentPhoneSession({},limited),limited);
+    now=limited.until;
+    await assert.rejects(()=>currentStore.currentPhoneSession({},limited),/重新验证/);
+    await currentStore.clearPhoneAccount({});
+    assert.equal(await currentStore.savedPhoneAccount({}),undefined);
+    now=originalTime;
+    console.log('PASS upgrade preserves limited access through its last valid millisecond and respects expiry and logout.');
   }
   const due=now+16500;
   assert.equal(service.phoneRenewalAt(short),due);
