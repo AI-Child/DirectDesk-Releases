@@ -1,7 +1,7 @@
 {
   "bundle": "com.directdesk.remote.debug",
-  "version": "0.2.31",
-  "build": 20064,
-  "size": 53076531,
-  "sha256": "ebcf15042bd210f51fa52b3e6073be4bd97d9866b67139ba78e48dfac79e22c5"
+  "build": 20107,
+  "version": "0.2.32",
+  "size": 25792839,
+  "sha256": "ba9813e5bc2fa7fda88213883bf2fa70ef7d260b887317e771bbbfbba8277135"
 }
