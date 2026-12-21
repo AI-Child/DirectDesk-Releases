@@ -344,6 +344,10 @@ func stopPhone() {
 // identity errors from a successful directory read take effect immediately.
 func (a *phoneAccount) activeRoster(ctx context.Context) ([]phonePeer, error) {
 	peers, err := a.roster(ctx)
+	return a.verifyActiveRoster(ctx, peers, err)
+}
+
+func (a *phoneAccount) verifyActiveRoster(ctx context.Context, peers []phonePeer, err error) ([]phonePeer, error) {
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, ctx.Err()
 	}
@@ -389,17 +393,42 @@ func watchPhone(a *phoneAccount) {
 			phone.Unlock()
 			return
 		}
-		if a.grant.current() == nil {
+		grant := a.grant.current()
+		if grant == nil {
 			a.stop()
 			phone.current = nil
 			phone.Unlock()
 			return
 		}
-		if a.route != nil && a.selected != "" {
-			b, err := a.activeTarget(a.ctx, a.selected)
-			if err != nil || b.key != a.key || b.ip != a.route.target {
-				a.closeRoute()
-			}
+		route, selected := a.route, a.selected
+		phone.Unlock()
+		if route == nil || selected == "" {
+			continue
+		}
+
+		// The directory request can take seconds. Keep path reads, disconnects
+		// and credential rotation responsive while it is in flight. Commit the
+		// result only for the very same account, stream and grant.
+		peers, err := readPhoneRoster(a.ctx, grant.token)
+		phone.Lock()
+		if phone.current != a {
+			phone.Unlock()
+			return
+		}
+		if a.route != route || a.selected != selected || a.grant.current() != grant {
+			phone.Unlock()
+			continue
+		}
+		if errors.Is(err, errAccess) {
+			a.invalidateRoster()
+		}
+		peers, err = a.verifyActiveRoster(a.ctx, peers, err)
+		var b binding
+		if err == nil {
+			b, err = a.targetFromRoster(selected, peers)
+		}
+		if err != nil || b.key != a.key || b.ip != route.target {
+			a.closeRoute()
 		}
 		phone.Unlock()
 	}
