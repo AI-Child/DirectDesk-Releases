@@ -3,13 +3,13 @@
 在每台电脑上安装同一款 DirectDesk，用同一账号登录，在「我的设备」选择对方。网络组件已内置，无需另外安装 NetBird。
 
 <!-- directdesk-downloads -->
-## 下载 DirectDesk 0.2.32
+## 下载 DirectDesk 0.2.33
 
 | 设备 | 下载与更新 | 适用范围 |
 | --- | --- | --- |
-| Windows 11 x64 | [完整安装包和增量更新](https://github.com/AI-Child/DirectDesk-Releases/releases/tag/v0.2.32) | 首次安装选文件名以 `-win-x64-setup.exe` 结尾的附件。 |
-| 原生鸿蒙 ARM64 | [构建 20107 和手机端源码](https://github.com/AI-Child/DirectDesk-Releases/releases/tag/harmony-v0.2.32-build.20107) | 客户端能查版本和查看说明。HAP 未签名，需开发者签名后才能安装。 |
-| 鸿蒙 4 兼容端 ARM64 | [构建 20107 的测试 APK](https://github.com/AI-Child/DirectDesk-Releases/releases/tag/android-v0.2.32-build.20107) | 需要系统支持安装 Android 应用。 |
+| Windows 11 x64 | [完整安装包和增量更新](https://github.com/AI-Child/DirectDesk-Releases/releases/tag/v0.2.33) | 首次安装选文件名以 `-win-x64-setup.exe` 结尾的附件。 |
+| 原生鸿蒙 ARM64 | [构建 20139 和手机端源码](https://github.com/AI-Child/DirectDesk-Releases/releases/tag/harmony-v0.2.33-build.20139) | GitHub 提供未签名的开发包。已加入华为 AppTest 的用户请通过原测试组更新，无需卸载。 |
+| 鸿蒙 4 兼容端 ARM64 | [构建 20139 的测试 APK](https://github.com/AI-Child/DirectDesk-Releases/releases/tag/android-v0.2.33-build.20139) | 需要系统支持安装 Android 应用。 |
 <!-- /directdesk-downloads -->
 
 ## 首次连接
